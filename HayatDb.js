@@ -7994,3 +7994,9 @@ app.use("/api", quotCostEstRoutes(connection));
 //
 const empDocFilesApi = require("./routes/empDocFilesApi");
 app.use("/api", empDocFilesApi(connection));
+//
+//app.use("/api/emp-ls-prov", require("./routes/empLsProvApi"));
+app.use("/api/emp-ls-prov", require("./routes/empLsProvApi")(connection));
+//
+app.use("/api", require("./routes/leaveSalLedgerApi")(connection));
+//

@@ -1,0 +1,334 @@
+// routes/leaveSalLedgerApi.js — Leave Salary Ledger (view / print only)  29-Nov-2026
+// Register in HayatDb.js:  app.use("/api", require("./routes/leaveSalLedgerApi")(connection));
+//
+//   GET /api/ls-ledger/emps                          employees + their 236-001… provision account
+//   GET /api/ls-ledger/:emp?from=yyyy-mm-dd&to=…     the ledger
+//
+// Rules (Nov 2026):
+//   Start      hr_mst.LAST_LEAVE_SAL_DT (paid up to that day) with hr_mst.LEAVE_SAL_UNPAID as opening;
+//              blank → date of joining, nil opening (same rule as EosbProv)
+//   Provided   per month: LEAVE_DAYS_PA / 12 days × paid days in the month / days in the month
+//              (approved unpaid leave — leave_type_mst.PAY_FLAG = 'N' — earns nothing), at the month's rate
+//   Rate       basic × 12 / 365 (same as Leave Salary Payment); basic of the month from approved salary
+//              revisions (sal_rev_hdr / sal_rev_dtl ITEM_TYPE 'B', from APPLY_FROM), else payroll_mst
+//   Revaluation  when basic changes: balance days × (new rate − old rate), so the balance is always
+//              balance days × current rate
+//   Paid (Dr)  leave_sal_pay L (leave salary, gross AMOUNT) and E (encashment)
+//   Advance    leave_sal_pay A — memo column only, balance not touched
+//   Posted     provision rows up to the as-on date of the employee's last posted EosbProv leave salary run
+//   G/L check  balance of the employee's own 236-001… account (acc_mst.REF_NO = emp code) in tran_acc,
+//              against ledger balance less what is provided but not yet posted
+const express = require("express");
+
+const LS_PROV_PREFIX = "236-001";
+
+const isIso = (s) => typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s);
+const n = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+const r2 = (v) => Math.round((n(v) + Number.EPSILON) * 100) / 100;
+const r4 = (v) => Math.round((n(v) + Number.EPSILON) * 10000) / 10000;
+const dmy = (iso) => (iso ? `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)}` : "");
+const D = (col, alias) => `DATE_FORMAT(${col}, '%Y-%m-%d') AS ${alias || col.split(".").pop()}`;
+
+// ---- dates as yyyy-mm-dd strings (UTC, no time-zone drift)
+const toD = (iso) => new Date(`${iso}T00:00:00Z`);
+const toIso = (d) => d.toISOString().slice(0, 10);
+const addDays = (iso, k) => { const d = toD(iso); d.setUTCDate(d.getUTCDate() + k); return toIso(d); };
+const monthStart = (iso) => `${iso.slice(0, 8)}01`;
+const monthEnd = (iso) => { const d = toD(monthStart(iso)); d.setUTCMonth(d.getUTCMonth() + 1); d.setUTCDate(0); return toIso(d); };
+const nextMonth = (iso) => addDays(monthEnd(iso), 1);
+const dayCount = (a, b) => Math.round((toD(b) - toD(a)) / 86400000) + 1; // inclusive
+const overlap = (a1, b1, a2, b2) => { const a = a1 > a2 ? a1 : a2; const b = b1 < b2 ? b1 : b2; return a <= b ? dayCount(a, b) : 0; };
+const monName = (iso) => ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][Number(iso.slice(5, 7)) - 1] + "-" + iso.slice(2, 4);
+const today = () => toIso(new Date());
+
+const rateOf = (basic) => r2(n(basic) * 12 / 365);
+
+/**
+ * The ledger engine — pure, so it can be checked without a database.
+ * emp: { APPT_DT, EXIT_DT, LAST_LEAVE_SAL_DT, LEAVE_SAL_UNPAID, LEAVE_DAYS_PA, BASIC_SAL }
+ * revs: approved basic revisions [{ APPLY_FROM, REV_NO, OLD_AMT, NEW_AMT }] sorted by APPLY_FROM
+ * unpaid: unpaid leave ranges [{ LEAVE_NO, from, to }]
+ * pays: leave_sal_pay rows [{ LS_NO, LS_TYPE, LS_DT, LEAVE_NO, DAYS, DAILY_RATE, AMOUNT, ADV_ADJ, DR_ACC_CODE }]
+ * runs: posted leave salary runs of the employee [{ PROV_NO, AS_ON_DT, VCHR_NO }] sorted by AS_ON_DT
+ */
+function buildLedger({ emp, revs, unpaid, pays, runs, to, lsAc }) {
+  const warnings = [];
+  const lsPaid = isIso(emp.LAST_LEAVE_SAL_DT) && (!emp.APPT_DT || emp.LAST_LEAVE_SAL_DT >= emp.APPT_DT)
+    ? emp.LAST_LEAVE_SAL_DT : null;
+  const start = lsPaid || emp.APPT_DT;
+  if (!isIso(start)) throw Object.assign(new Error("The employee has no date of joining — set it in the Employee Master"), { status: 400 });
+  const accrFrom = lsPaid ? addDays(lsPaid, 1) : start;           // paid up to LAST_LEAVE_SAL_DT → earns from the next day
+  const end = isIso(emp.EXIT_DT) && emp.EXIT_DT < to ? emp.EXIT_DT : to;
+  const daysPa = n(emp.LEAVE_DAYS_PA) || 30;
+  const opening = lsPaid ? r2(emp.LEAVE_SAL_UNPAID) : 0;
+
+  // basic in force on a date: last approved revision applied by then, else the old basic of the first one, else the master
+  const basicOn = (iso) => {
+    let b = null;
+    for (const r of revs) if (r.APPLY_FROM <= iso) b = n(r.NEW_AMT);
+    if (b != null) return b;
+    return revs.length ? n(revs[0].OLD_AMT) : n(emp.BASIC_SAL);
+  };
+
+  // ---- events, then one pass in date order
+  // order on the same date: revaluation (1st of month) → payments → month-end provision
+  const ev = [];
+  for (const r of revs) {
+    if (r.APPLY_FROM > accrFrom && r.APPLY_FROM <= end) ev.push({ date: r.APPLY_FROM, ord: 0, type: "R", rev: r });
+  }
+  for (const p of pays) {
+    if (p.LS_DT < start || (lsPaid && p.LS_DT <= lsPaid) || p.LS_DT > to) continue;
+    ev.push({ date: p.LS_DT, ord: 1, type: "P", pay: p });
+  }
+  if (accrFrom <= end) {
+    for (let m = monthStart(accrFrom); m <= end; m = nextMonth(m)) {
+      const s = m < accrFrom ? accrFrom : m;
+      const me = monthEnd(m);
+      const e = me > end ? end : me;
+      if (s > e) continue;
+      const cal = dayCount(s, e);
+      const off = unpaid.reduce((t, u) => t + overlap(s, e, u.from, u.to), 0);
+      const offLeaves = unpaid.filter((u) => overlap(s, e, u.from, u.to) > 0).map((u) => u.LEAVE_NO);
+      const earned = r4((daysPa / 12) * (Math.max(cal - off, 0) / dayCount(m, me)));
+      ev.push({ date: e, ord: 2, type: "A", m, s, e, cal, off, offLeaves, earned, full: s === m && e === me });
+    }
+  }
+  ev.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.ord - b.ord));
+
+  let basic = basicOn(accrFrom <= end ? accrFrom : start);
+  let rate = rateOf(basic);
+  let balAmt = opening;
+  let balDays = rate > 0 ? r4(opening / rate) : 0;
+  if (opening && !(rate > 0)) warnings.push("No basic salary on the start date — opening days cannot be worked out");
+
+  const rows = [{
+    date: start, kind: "O",
+    particulars: lsPaid ? `Opening — leave salary unpaid on last paid date ${dmy(lsPaid)}` : `Opening — joined ${dmy(start)}`,
+    ref: lsPaid ? "Employee Master" : "", basic, rate, days: balDays, provided: opening || null, paid: null, advance: null,
+    balDays, balance: balAmt,
+  }];
+
+  for (const x of ev) {
+    if (x.type === "R") {
+      const nb = n(x.rev.NEW_AMT);
+      const nr = rateOf(nb);
+      if (nr === rate) { basic = nb; continue; }
+      const target = r2(balDays * nr);
+      const adj = r2(target - balAmt);
+      basic = nb; rate = nr; balAmt = target;
+      rows.push({
+        date: x.date, kind: "R", rev: x.rev.REV_NO,
+        particulars: `Revaluation — basic ${n(x.rev.OLD_AMT).toFixed(2)} → ${nb.toFixed(2)} on ${r2(balDays)} days`,
+        ref: x.rev.REV_NO, basic, rate, days: null, provided: adj, paid: null, advance: null, balDays, balance: balAmt,
+      });
+    } else if (x.type === "A") {
+      const b = basicOn(x.s);
+      if (b !== basic) { basic = b; rate = rateOf(b); }          // a basic change not caught as a revision event
+      const amt = r2(x.earned * rate);
+      balDays = r4(balDays + x.earned);
+      balAmt = r2(balAmt + amt);
+      const part = x.full ? `Provision ${monName(x.m)}` : `Provision ${monName(x.m)} (${dmy(x.s).slice(0, 5)}–${dmy(x.e).slice(0, 5)})`;
+      rows.push({
+        date: x.date, kind: "A",
+        particulars: x.off ? `${part} · ${x.off} day${x.off > 1 ? "s" : ""} unpaid leave` : part,
+        ref: x.offLeaves.join(", "), basic, rate, days: x.earned, provided: amt, paid: null, advance: null,
+        balDays, balance: balAmt, unpaidDays: x.off || 0,
+      });
+    } else {
+      const p = x.pay;
+      if (p.LS_TYPE === "A") {
+        rows.push({
+          date: x.date, kind: "V", particulars: "Advance against leave (memo — balance not changed)",
+          ref: p.LS_NO, basic: null, rate: null, days: null, provided: null, paid: null, advance: r2(p.AMOUNT),
+          balDays, balance: balAmt,
+        });
+        continue;
+      }
+      const days = n(p.DAYS);
+      balDays = r4(balDays - days);
+      balAmt = r2(balAmt - n(p.AMOUNT));
+      const otherAc = lsAc && p.DR_ACC_CODE && p.DR_ACC_CODE !== lsAc;
+      rows.push({
+        date: x.date, kind: "P",
+        particulars: (p.LS_TYPE === "E" ? "Leave encashment" : `Leave salary paid${p.LEAVE_NO ? " · " + p.LEAVE_NO : ""}`)
+          + (n(p.ADV_ADJ) > 0 ? ` · advance adjusted ${r2(p.ADV_ADJ).toFixed(2)}` : ""),
+        ref: p.LS_NO, basic: null, rate: r2(p.DAILY_RATE), days: -days, provided: null, paid: r2(p.AMOUNT), advance: null,
+        balDays, balance: balAmt, drAc: p.DR_ACC_CODE || "", otherAc: !!otherAc,
+      });
+    }
+  }
+
+  // posted: provision / revaluation rows up to the as-on date of a posted run
+  const lastRun = runs.length ? runs[runs.length - 1] : null;
+  for (const r of rows) {
+    if (r.kind !== "A" && r.kind !== "R") continue;
+    const run = runs.find((x) => x.AS_ON_DT >= r.date);
+    r.posted = run ? `LSAL-${run.PROV_NO}` : "";
+  }
+  if (rate > 0 && Math.abs(r2(balDays * rate) - balAmt) > 1) {
+    warnings.push(`Balance ${balAmt.toFixed(2)} differs from ${r2(balDays)} days × ${rate.toFixed(2)} — a voucher was paid at a rate other than the current basic`);
+  }
+  return { start, accrFrom, end, daysPa, opening, rows, rate, basic, lastRun, warnings, lsPaid };
+}
+
+/** rows from `from` on, with everything earlier folded into a brought-forward line */
+function cutFrom(rows, from) {
+  if (!isIso(from) || !rows.length || from <= rows[0].date) return rows;
+  const before = rows.filter((r) => r.date < from);
+  const after = rows.filter((r) => r.date >= from);
+  const last = before[before.length - 1];
+  return [{
+    date: from, kind: "O", particulars: `Balance brought forward on ${dmy(from)}`, ref: "",
+    basic: last.basic ?? null, rate: last.rate ?? null, days: last.balDays, provided: last.balance, paid: null, advance: null,
+    balDays: last.balDays, balance: last.balance,
+  }, ...after];
+}
+
+module.exports = function (connection) {
+  const router = express.Router();
+  const db = connection.promise();
+  const fail = (res, code, message) => res.status(code).json({ success: false, message });
+
+  // ---------- employee list ----------
+  router.get("/ls-ledger/emps", async (req, res) => {
+    try {
+      const [rows] = await db.query(
+        `SELECT e.EMP_CODE, e.EMP_NAME, e.EMP_CATG, c.catg_name AS CATG_NAME, e.EMP_STATUS,
+                (SELECT MIN(a.ACC_CODE) FROM acc_mst a
+                  WHERE a.REF_NO = e.EMP_CODE AND a.ACC_CODE LIKE CONCAT(?, '%')) AS LS_AC
+           FROM emp_mst e LEFT JOIN emp_catg_mst c ON c.catg_code = e.EMP_CATG
+          ORDER BY e.EMP_CODE`,
+        [LS_PROV_PREFIX]
+      );
+      res.json({ success: true, rows });
+    } catch (e) {
+      console.error("ls-ledger/emps", e);
+      fail(res, 500, e.message);
+    }
+  });
+
+  // ---------- the ledger ----------
+  router.get("/ls-ledger/:emp", async (req, res) => {
+    const code = String(req.params.emp || "").trim().toUpperCase();
+    const to = isIso(req.query.to) ? req.query.to : today();
+    const from = isIso(req.query.from) ? req.query.from : null;
+    try {
+      const [[emp]] = await db.query(
+        `SELECT e.EMP_CODE, e.EMP_NAME, e.EMP_CATG, c.catg_name AS CATG_NAME, e.EMP_STATUS,
+                ${D("e.APPT_DT")}, ${D("e.EXIT_DT")},
+                COALESCE(h.LEAVE_DAYS_PA, 30) AS LEAVE_DAYS_PA, ${D("h.LAST_LEAVE_SAL_DT")},
+                COALESCE(h.LEAVE_SAL_UNPAID, 0) AS LEAVE_SAL_UNPAID, COALESCE(p.BASIC_SAL, 0) AS BASIC_SAL
+           FROM emp_mst e
+           LEFT JOIN emp_catg_mst c ON c.catg_code = e.EMP_CATG
+           LEFT JOIN hr_mst h       ON h.EMP_CODE = e.EMP_CODE
+           LEFT JOIN payroll_mst p  ON p.EMP_CODE = e.EMP_CODE
+          WHERE e.EMP_CODE = ?`,
+        [code]
+      );
+      if (!emp) return fail(res, 404, `Employee ${code} not found`);
+
+      const [[ac]] = await db.query(
+        "SELECT ACC_CODE, ACC_HEAD FROM acc_mst WHERE REF_NO = ? AND ACC_CODE LIKE CONCAT(?, '%') ORDER BY ACC_CODE LIMIT 1",
+        [code, LS_PROV_PREFIX]
+      );
+      const lsAc = ac ? String(ac.ACC_CODE).trim() : "";
+
+      const [revs] = await db.query(
+        `SELECT h.REV_NO, ${D("h.APPLY_FROM")}, d.OLD_AMT, d.NEW_AMT
+           FROM sal_rev_hdr h JOIN sal_rev_dtl d ON d.REV_NO = h.REV_NO AND d.ITEM_TYPE = 'B'
+          WHERE h.EMP_CODE = ? AND h.STATUS = 'A'
+          ORDER BY h.APPLY_FROM, h.REV_NO`,
+        [code]
+      );
+
+      // approved / resumed leave that is unpaid (leave_type_mst.PAY_FLAG = 'N'); resumed → ends the day before resuming
+      let unpaid = [];
+      const warn = [];
+      try {
+        const [lv] = await db.query(
+          `SELECT a.LEAVE_NO, a.STATUS, ${D("a.FROM_DT")}, ${D("a.TO_DT")}, ${D("a.RESUME_DT")}
+             FROM leave_appl a JOIN leave_type_mst lt ON lt.LEAVE_TYPE = a.LEAVE_TYPE
+            WHERE a.EMP_CODE = ? AND a.STATUS IN ('A','S') AND lt.PAY_FLAG = 'N'`,
+          [code]
+        );
+        unpaid = lv
+          .map((l) => ({
+            LEAVE_NO: l.LEAVE_NO, from: l.FROM_DT,
+            to: l.STATUS === "S" && isIso(l.RESUME_DT) ? addDays(l.RESUME_DT, -1) : l.TO_DT,
+          }))
+          .filter((u) => isIso(u.from) && isIso(u.to) && u.from <= u.to);
+      } catch (e) {
+        if (e.code !== "ER_BAD_FIELD_ERROR") throw e;
+        warn.push("leave_type_mst has no PAY_FLAG column — unpaid leave is not deducted from the provision");
+      }
+
+      const [pays] = await db.query(
+        `SELECT LS_NO, LS_TYPE, ${D("LS_DT")}, LEAVE_NO, DAYS, DAILY_RATE, AMOUNT, ADV_ADJ, DR_ACC_CODE
+           FROM leave_sal_pay WHERE EMP_CODE = ? ORDER BY LS_DT, LS_NO`,
+        [code]
+      );
+
+      const [runs] = await db.query(
+        `SELECT h.PROV_NO, ${D("h.AS_ON_DT")}, h.TRAN_TYPE, h.VCHR_NO, d.CLOSING
+           FROM eosb_prov_dtl d
+           JOIN eosb_prov_hdr h ON h.PROV_TYPE = d.PROV_TYPE AND h.PROV_NO = d.PROV_NO
+          WHERE h.PROV_TYPE = 'L' AND h.STATUS = 'P' AND d.EMP_CODE = ?
+          ORDER BY h.AS_ON_DT, h.PROV_NO`,
+        [code]
+      );
+
+      const L = buildLedger({ emp, revs, unpaid, pays, runs, to, lsAc });
+      const rows = cutFrom(L.rows, from);
+      const last = rows[rows.length - 1];
+      const body = rows.filter((r) => r.kind !== "O");
+      const sum = (k, kinds) => r2(body.filter((r) => kinds.includes(r.kind)).reduce((t, r) => t + n(r[k]), 0));
+      const totals = {
+        opening: rows[0].kind === "O" ? r2(rows[0].balance) : 0,
+        openingDays: rows[0].kind === "O" ? r4(rows[0].balDays) : 0,
+        provided: sum("provided", ["A"]),
+        reval: sum("provided", ["R"]),
+        paid: sum("paid", ["P"]),
+        advance: sum("advance", ["V"]),
+        unpaidDays: body.reduce((t, r) => t + n(r.unpaidDays), 0),
+        balance: r2(last.balance),
+        balDays: r4(last.balDays),
+      };
+
+      // ---------- G/L check: the employee's own provision account ----------
+      let gl = null;
+      if (lsAc) {
+        const [[b]] = await db.query(
+          `SELECT COALESCE(SUM(CASE WHEN DB_CR = 'C' THEN AMOUNT ELSE -AMOUNT END), 0) AS BAL
+             FROM tran_acc WHERE ACC_CODE = ? AND DATTE <= ?`,
+          [lsAc, to]
+        );
+        const asOn = L.lastRun ? L.lastRun.AS_ON_DT : null;
+        // provided / revalued after the last posted run (whole ledger, not only the rows shown)
+        const unposted = r2(L.rows.filter((r) => (r.kind === "A" || r.kind === "R") && (!asOn || r.date > asOn))
+          .reduce((t, r) => t + n(r.provided), 0));
+        const expected = r2(totals.balance - unposted);
+        const otherAcPaid = r2(L.rows.filter((r) => r.kind === "P" && r.otherAc).reduce((t, r) => t + n(r.paid), 0));
+        gl = {
+          acc: lsAc, head: ac.ACC_HEAD || "", balance: r2(b.BAL), asOf: to,
+          lastRun: L.lastRun ? { provNo: L.lastRun.PROV_NO, asOn, vchr: `${L.lastRun.TRAN_TYPE || ""}/${L.lastRun.VCHR_NO || ""}` } : null,
+          unposted, expected, diff: r2(r2(b.BAL) - expected), otherAcPaid,
+        };
+      }
+
+      res.json({
+        success: true,
+        emp: { ...emp, LS_AC: lsAc, LS_AC_HEAD: ac ? ac.ACC_HEAD : "" },
+        start: L.start, accrFrom: L.accrFrom, end: L.end, from: rows[0].date, to,
+        daysPa: L.daysPa, basicNow: L.basic, rateNow: L.rate,
+        rows, totals, gl, warnings: [...warn, ...L.warnings],
+      });
+    } catch (e) {
+      console.error("ls-ledger", e);
+      fail(res, e.status || 500, e.sqlMessage || e.message);
+    }
+  });
+
+  return router;
+};
+
+module.exports.buildLedger = buildLedger; // for testing
