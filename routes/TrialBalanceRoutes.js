@@ -14,6 +14,8 @@ const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 //  - ac_list is a UNION ALL of acc_mst / sup_mst / cus_mst, so a code present
 //    in two masters would otherwise come back twice;
 //  - rpln_mst's key is (PRIMARY_GROUP, REPORT_LN).
+// acc_mst is joined on its primary key (ACC_CODE) only for GL_CODE, so it can't
+// duplicate rows either; customers / suppliers get GL_CODE = ''.
 const RPLN_JOIN = `
         LEFT JOIN (SELECT AC_CODE,
                           MAX(AC_HEAD)   AS AC_HEAD,
@@ -24,14 +26,16 @@ const RPLN_JOIN = `
                           MAX(RP_HEAD)       AS RP_HEAD,
                           MAX(PRIMARY_GROUP) AS PRIMARY_GROUP
                      FROM rpln_mst
-                    GROUP BY REPORT_LN) r ON r.REPORT_LN = l.REPORT_LN`;
+                    GROUP BY REPORT_LN) r ON r.REPORT_LN = l.REPORT_LN
+        LEFT JOIN acc_mst a ON a.ACC_CODE = x.ACC_CODE`;
 
 const COMMON_COLS = `
              COALESCE(l.REPORT_LN, '')                       AS REPORT_LN,
              COALESCE(r.RP_HEAD, '')                         AS RP_HEAD,
              COALESCE(r.PRIMARY_GROUP, '')                   AS PRIMARY_GROUP,
              x.ACC_CODE                                      AS AC_CODE,
-             COALESCE(l.AC_HEAD, '** Not in A/c master **')  AS AC_HEAD,`;
+             COALESCE(l.AC_HEAD, '** Not in A/c master **')  AS AC_HEAD,
+             COALESCE(a.GL_CODE, '')                         AS GL_CODE,`;
 
 module.exports = function (connection) {
   const router = express.Router();

@@ -8002,3 +8002,5 @@ app.use("/api", require("./routes/leaveSalLedgerApi")(connection));
 //
 gitTypesApi = require("./routes/gitTypesApi"); app.use("/api", gitTypesApi(connection));
 // 
+const glLovApi = require("./routes/glLovApi");
+app.use("/api", glLovApi(connection));
