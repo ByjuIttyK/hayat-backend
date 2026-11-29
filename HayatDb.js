@@ -8000,3 +8000,5 @@ app.use("/api/emp-ls-prov", require("./routes/empLsProvApi")(connection));
 //
 app.use("/api", require("./routes/leaveSalLedgerApi")(connection));
 //
+gitTypesApi = require("./routes/gitTypesApi"); app.use("/api", gitTypesApi(connection));
+// 
