@@ -15,9 +15,10 @@
 //    home page is opened many times a day and the figures do not change by the
 //    second. The Refresh button on the page passes refresh=1.
 //  - Access rights are applied on the screen (usePermissions.canView on each
-//    tile's `access` key), the same keys as Mainmenu.tsx.
+//    tile's `access` key), the same keys as Mainmenu.tsx. Flip tiles carry an `access`
+//    key on each view as well, so a user only sees the views he may open.
 //  - Adding a tile later = one more entry in TILES. The screen already knows how
-//    to draw each `type` (number, ageing, bars, line, donut, pie, hbar).
+//    to draw each `type` (number, ageing, bars, line, donut, pie, hbar, flip).
 //
 // Data sources (same rules as the existing screens)
 //  - Sales            : fab_inv_hdr (INV_CANCELLED <> 'Y'), value NET_AMT   (as salesCollectionApi.js)
@@ -38,7 +39,11 @@ const CACHE_MS = 5 * 60 * 1000;
 // VERIFY: salesCollectionApi.js labels '02' as Cash Receipt; the menu uses RV/01.
 const RECEIPT_TYPES = ["01", "03"];
 // Settlement mix pie: tran type → label (anything else is "Other")
-const MIX_LABEL = { "01": "Cash", "03": "Bank / cheque", "05": "Journal", "10": "Credit note" };
+// PDCs issued in v_all_cheques. VERIFY against: SELECT DISTINCT TRAN_TYPE, PDCTYPE FROM v_all_cheques;
+// (received is TRAN_TYPE '03' + PDCTYPE 'PDCRCD'; payment vouchers are '02' / '04')
+// Pie slice colours (soft so the red stands out): fine → watch → late
+const PIE = { green: "#B7DFA5", yellow: "#F6E08A", orange: "#F4B183", red: "#C8102E", blue: "#A9C4EB", grey: "#C9CFD8" };
+const PDC_ISSUED_WHERE = "TRAN_TYPE = '04' AND PDCTYPE LIKE 'PDCIS%'";
 
 // ---------- helpers ----------
 const num = (v) => Number(v || 0);
@@ -64,6 +69,60 @@ const monthList = (f, t, max = 12) => {
   while (d <= t && out.length < 60) { out.push({ key: ym(d), label: MON[d.getMonth()] }); d.setMonth(d.getMonth() + 1); }
   return out.slice(-max);
 };
+
+/** PDC rows [{D, A}] → 'bars' tile: Due (date passed / today), next 6 months, Later */
+const pdcByMonth = (rows, today) => {
+  const next = [];
+  for (let k = 0; k < 6; k++) { const d = new Date(today.getFullYear(), today.getMonth() + k, 1); next.push({ key: ym(d), label: MON[d.getMonth()] }); }
+  const slots = [{ key: "PAST", label: "Due" }, ...next, { key: "LATER", label: "Later" }].map((s) => ({ ...s, v: 0 }));
+  rows.forEach((r) => {
+    const d = r.D;
+    const s = !d || d <= today ? slots[0] : slots.find((x) => x.key === ym(d)) || slots[slots.length - 1];
+    s.v += num(r.A);
+  });
+  const values = slots.map((s) => r2(s.v));
+  return {
+    type: "bars", total: r2(values.reduce((a, v) => a + v, 0)), totalLabel: `${rows.length} cheques`,
+    labels: slots.map((s) => s.label), values, highlightFirst: true,
+  };
+};
+
+/** Open invoices → ageing pie (0–30 pale green, 31–60 pale yellow, 61–90 orange, 90+ red) */
+const ageingPie = (open) => {
+  const B = [["0–30 days", 30, PIE.green], ["31–60 days", 60, PIE.yellow], ["61–90 days", 90, PIE.orange], ["Over 90 days", Infinity, PIE.red]];
+  const parts = B.map(([label, , color]) => ({ label, amount: 0, color }));
+  open.forEach((i) => { parts[B.findIndex(([, max]) => i.AGE <= max)].amount += i.BAL; });
+  parts.forEach((p) => (p.amount = r2(p.amount)));
+  return { type: "pie", total: r2(parts.reduce((a, p) => a + p.amount, 0)), parts };
+};
+
+/** PDC rows [{D, A}] → timing pie: past due red, this month yellow, next month green, later blue */
+const pdcPie = (rows, today) => {
+  const m0 = ym(today), m1 = ym(new Date(today.getFullYear(), today.getMonth() + 1, 1));
+  const parts = [
+    { label: "Date passed", amount: 0, color: PIE.red },
+    { label: "This month", amount: 0, color: PIE.yellow },
+    { label: "Next month", amount: 0, color: PIE.green },
+    { label: "Later", amount: 0, color: PIE.blue },
+  ];
+  rows.forEach((r) => {
+    const d = r.D;
+    const i = !d || d <= today ? 0 : ym(d) === m0 ? 1 : ym(d) === m1 ? 2 : 3;
+    parts[i].amount += num(r.A);
+  });
+  parts.forEach((p) => (p.amount = r2(p.amount)));
+  return { type: "pie", total: r2(parts.reduce((a, p) => a + p.amount, 0)), parts };
+};
+
+/** Runs each view of a flip tile on its own — a failing view comes back as type 'error'. */
+const flip = async (views) => ({
+  type: "flip",
+  views: await Promise.all(views.map(async ({ run, ...v }) => {
+    if (!run) return v;
+    try { const d = await run(); return d ? { ...v, ...d } : { ...v, type: "error", error: "No data" }; }
+    catch (err) { console.error(`home-tiles view ${v.key}:`, err.message); return { ...v, type: "error", error: err.message }; }
+  })),
+});
 
 // ---------- the tiles ----------
 // section: work | sales | purchase | analysis   span: columns out of 6
@@ -305,60 +364,96 @@ const TILES = [
   },
 
   // ── Analysis ─────────────────────────────────────────────────────────────
+  // Flip tiles: type 'flip' carries `views`, each one a normal tile body (hbar, bars, …)
+  // with its own title / sub / href / access. The first view shows; the flip button,
+  // the dots or a right-click switch views. A view of type 'component' has no data here —
+  // the screen draws it with its own React view (it loads /api/dash/... itself).
   {
-    key: "top_customers", section: "analysis", span: 2, title: "Top 5 customers", sub: "Outstanding · AED",
+    key: "top_parties", section: "analysis", span: 2, title: "Top 5 customers", sub: "Outstanding · AED",
     access: "cusbal", href: "/RepParamForm/CUSBAL",
     async run(db, ctx) {
-      const open = await ctx.openInvoices();
-      const by = {};
-      open.forEach((i) => {
-        const c = (by[i.CUST_CODE] = by[i.CUST_CODE] || { label: i.CUST_NAME || i.CUST_CODE, amount: 0 });
-        c.amount += i.BAL;
-      });
-      const rows = Object.values(by).sort((a, b) => b.amount - a.amount).slice(0, 5)
-        .map((c) => ({ label: c.label, amount: r2(c.amount) }));
-      return { type: "hbar", rows };
+      return flip([
+        {
+          key: "cust", title: "Top 5 customers", sub: "Outstanding · AED", color: "blue",
+          access: "cusbal", href: "/RepParamForm/CUSBAL",
+          async run() {
+            const open = await ctx.openInvoices();
+            const by = {};
+            open.forEach((i) => {
+              const c = (by[i.CUST_CODE] = by[i.CUST_CODE] || { label: i.CUST_NAME || i.CUST_CODE, amount: 0 });
+              c.amount += i.BAL;
+            });
+            const rows = Object.values(by).sort((a, b) => b.amount - a.amount).slice(0, 5)
+              .map((c) => ({ label: c.label, amount: r2(c.amount) }));
+            return { type: "hbar", rows };
+          },
+        },
+        {
+          key: "ageing_pie", title: "Receivables by age", sub: "Open invoices · AED", color: "red",
+          access: "cusageing", href: "/CusAgeingSum/01/01",
+          async run() { return ageingPie(await ctx.openInvoices()); },
+        },
+        {
+          key: "supp", title: "Top 5 suppliers", sub: "Payable · AED", color: "orange",
+          access: "supbal", href: "/RepParamForm/SUPBAL",
+          async run() {
+            // same supplier balance as the Payables tile, top 5 by credit balance
+            const [rows] = await db.query(
+              `SELECT x.ACC_CODE, s.SUP_NAME, x.BAL FROM (
+                 SELECT t.ACC_CODE, SUM(CASE WHEN t.DB_CR = 'C' THEN t.AMOUNT ELSE -t.AMOUNT END) AS BAL
+                   FROM tran_acc t JOIN sup_mst s ON s.SUP_CODE = t.ACC_CODE
+                  WHERE t.DATTE <= ?
+                  GROUP BY t.ACC_CODE
+               ) x JOIN sup_mst s ON s.SUP_CODE = x.ACC_CODE
+               WHERE x.BAL > 0.005
+               ORDER BY x.BAL DESC LIMIT 5`,
+              [`${ctx.todayYmd} 23:59:59`]
+            );
+            return { type: "hbar", rows: rows.map((r) => ({ label: r.SUP_NAME || r.ACC_CODE, amount: r2(r.BAL) })) };
+          },
+        },
+        { key: "payables", title: "Payables due", sub: "Supplier invoices by due date · AED", color: "gold", type: "component", component: "payables", access: "supbal" },
+        { key: "payables_pie", title: "Payables by due date", sub: "Supplier invoices · AED", color: "red", type: "component", component: "payables_pie", access: "supbal" },
+      ]);
     },
   },
   {
-    key: "settle_mix", section: "analysis", span: 2, title: "How customers paid", sub: "Credits to customer accounts · this period",
+    key: "cash_views", section: "analysis", span: 2, title: "Cash flow — next 8 weeks", sub: "Expected in vs out · AED",
     access: "cusbal", href: "/AcLedger/View",
     async run(db, ctx) {
-      const [rows] = await db.query(
-        `SELECT t.TRAN_TYPE AS T, SUM(t.AMOUNT) AS A
-           FROM tran_acc t JOIN cus_mst c ON c.CUST_CODE = t.ACC_CODE
-          WHERE t.DB_CR = 'C' AND t.DATTE BETWEEN ? AND ?
-          GROUP BY t.TRAN_TYPE`,
-        [ctx.from, `${ctx.to} 23:59:59`]
-      );
-      // Sales returns / other credits fold into "Other"
-      const agg = {};
-      rows.forEach((r) => { const k = MIX_LABEL[r.T] || "Other"; agg[k] = (agg[k] || 0) + num(r.A); });
-      const parts = Object.entries(agg).map(([label, amount]) => ({ label, amount: r2(amount) }))
-        .filter((p) => p.amount > 0).sort((a, b) => b.amount - a.amount);
-      return { type: "pie", total: r2(parts.reduce((a, p) => a + p.amount, 0)), parts };
+      return flip([
+        { key: "cashflow", title: "Cash flow — next 8 weeks", sub: "Expected in vs out · AED", color: "blue", type: "component", component: "cashflow" },
+        { key: "bank", title: "Cash and bank position", sub: "Balances as on today · AED", color: "blue", type: "component", component: "bank" },
+        { key: "wip", title: "Jobs — W.I.P. not invoiced", sub: "Cost built up, no invoice yet · AED", color: "grey", type: "component", component: "wip", access: "mfgjob" },
+      ]);
     },
   },
   {
-    key: "pdc_maturity", section: "analysis", span: 2, title: "PDCs in hand", sub: "By cheque month · AED",
+    key: "pdc_maturity", section: "analysis", span: 2, title: "PDCs received", sub: "In hand by cheque month · AED",
     access: "pdcr", href: "/PdcRcdRegister",
     async run(db, ctx) {
-      const rows = await ctx.pdcInHand();
-      const next = [];
-      for (let k = 0; k < 6; k++) { const d = new Date(ctx.today.getFullYear(), ctx.today.getMonth() + k, 1); next.push({ key: ym(d), label: MON[d.getMonth()] }); }
-      const slots = [{ key: "PAST", label: "Due" }, ...next, { key: "LATER", label: "Later" }].map((s) => ({ ...s, v: 0 }));
-      rows.forEach((r) => {
-        const d = r.D;
-        let s;
-        if (!d || d <= ctx.today) s = slots[0];
-        else s = slots.find((x) => x.key === ym(d)) || slots[slots.length - 1];
-        s.v += num(r.A);
-      });
-      const values = slots.map((s) => r2(s.v));
-      return {
-        type: "bars", total: r2(values.reduce((a, v) => a + v, 0)), totalLabel: `${rows.length} cheques`,
-        labels: slots.map((s) => s.label), values, highlightFirst: true,
-      };
+      return flip([
+        {
+          key: "rcvd", title: "PDCs received", sub: "In hand by cheque month · AED", color: "blue",
+          access: "pdcr", href: "/PdcRcdRegister",
+          async run() { return pdcByMonth(await ctx.pdcInHand(), ctx.today); },
+        },
+        {
+          key: "rcvd_pie", title: "PDCs received — timing", sub: "In hand by cheque date · AED", color: "blue",
+          access: "pdcr", href: "/PdcRcdRegister",
+          async run() { return pdcPie(await ctx.pdcInHand(), ctx.today); },
+        },
+        {
+          key: "issued", title: "PDCs issued", sub: "To suppliers by cheque month · AED", color: "orange",
+          access: "pdcr", href: "/PdcRcdRegister",
+          async run() { return pdcByMonth(await ctx.pdcIssued(), ctx.today); },
+        },
+        {
+          key: "issued_pie", title: "PDCs issued — timing", sub: "To suppliers by cheque date · AED", color: "orange",
+          access: "pdcr", href: "/PdcRcdRegister",
+          async run() { return pdcPie(await ctx.pdcIssued(), ctx.today); },
+        },
+      ]);
     },
   },
 ];
@@ -390,7 +485,7 @@ module.exports = function (connection) {
     fromD = fromD || new Date(today.getFullYear(), 0, 1);
     toDt = toDt || today;
 
-    let openP = null, pdcP = null, exP = null;
+    let openP = null, pdcP = null, pdcIP = null, exP = null;
     const collP = new Map();
     return {
       today, todayYmd: ymd(today), fromD, toD: toDt, from: ymd(fromD), to: ymd(toDt),
@@ -404,6 +499,16 @@ module.exports = function (connection) {
               AND IFNULL(REALISED, 'N') <> 'Y' AND IFNULL(AMOUNT, 0) <> 0`
         ).then(([rows]) => rows.map((r) => ({ D: toD(r.D), A: num(r.A) })));
         return pdcP;
+      },
+      // PDCs issued and not yet presented / realised: [{ D: cheque date, A: amount }]
+      pdcIssued() {
+        if (!pdcIP) pdcIP = db.query(
+          `SELECT CHQ_DATE AS D, IFNULL(AMOUNT, 0) AS A
+             FROM v_all_cheques
+            WHERE ${PDC_ISSUED_WHERE}
+              AND IFNULL(REALISED, 'N') <> 'Y' AND IFNULL(AMOUNT, 0) <> 0`
+        ).then(([rows]) => rows.map((r) => ({ D: toD(r.D), A: num(r.A) })));
+        return pdcIP;
       },
       // Exception Centre checks over the period: { checkKey: row count }, or null when unavailable
       exceptions() {
