@@ -16,19 +16,31 @@ const C = {
   invNo: "INV_NO",
   invDate: "INV_DATE",
   cusCode: "CUST_CODE",
-  jobNo: "JOB_NO",
-  lpoNo: "LPO_NO",
-  taxable: "TAXABLE_AMT", // invoice taxable value (after contract % and discount)
-  vat: "VAT_AMT",
-  net: "NET_AMT",
-  // detail
+  jobNo: "JOB_NO",   // check with: desc fab_inv_hdr   (set to "" if there is no such column)
+  lpoNo: "LPO_NO",   // check with: desc fab_inv_hdr   (set to "" if there is no such column)
+  // detail (fab_inv_dtl)
   dSrNo: "SR_NO",
   dPanel: "PANEL_NO",
-  dDesc: "DESCRIPTION",
-  dUnit: "UNIT",
+  dDesc: "INV_ITEM_DESC",
+  dUnit: "INV_UNIT",
   dQty: "INV_QTY",
   dRate: "INV_RATE",
+  dDisc: "DIS_COUNT",
+  dVatPerc: "VAT_PERC",
 };
+
+// Line taxable = INV_QTY × INV_RATE − DIS_COUNT ; line VAT = taxable × VAT_PERC / 100
+const LINE_TAXABLE = `(IFNULL(${C.dQty},0) * IFNULL(${C.dRate},0) - IFNULL(${C.dDisc},0))`;
+
+// Per-invoice totals worked out from fab_inv_dtl (fab_inv_hdr has no total columns)
+const INV_TOTALS = `
+  (SELECT ${C.invNo} AS INV_NO,
+          ROUND(SUM(${LINE_TAXABLE}), 2)                                   AS taxable,
+          ROUND(SUM(${LINE_TAXABLE} * IFNULL(${C.dVatPerc},0) / 100), 2)   AS vat
+     FROM ${C.dtl}
+    GROUP BY ${C.invNo})`;
+
+const colOrNull = (col, alias) => (col ? `h.${col} AS ${alias}` : `NULL AS ${alias}`);
 
 const MAX_RETRY = 5;
 
@@ -62,12 +74,13 @@ module.exports = function (connection) {
       const [rows] = await db.query(
         `SELECT h.${C.invNo} AS invNo,
                 DATE_FORMAT(h.${C.invDate}, '%d/%m/%Y') AS invDate,
-                h.${C.jobNo}  AS jobNo,
-                h.${C.lpoNo}  AS lpoNo,
-                IFNULL(h.${C.taxable},0) AS taxable,
-                IFNULL(h.${C.vat},0)     AS vat,
-                IFNULL(h.${C.net},0)     AS net
+                ${colOrNull(C.jobNo, "jobNo")},
+                ${colOrNull(C.lpoNo, "lpoNo")},
+                IFNULL(t.taxable,0)                 AS taxable,
+                IFNULL(t.vat,0)                     AS vat,
+                IFNULL(t.taxable,0) + IFNULL(t.vat,0) AS net
            FROM ${C.hdr} h
+           LEFT JOIN ${INV_TOTALS} t ON t.INV_NO = h.${C.invNo}
            LEFT JOIN cons_inv_dtl d ON d.INV_NO = h.${C.invNo}
           WHERE h.${C.cusCode} = ?
             AND (d.CONS_NO IS NULL OR d.CONS_NO = ?)
@@ -90,7 +103,8 @@ module.exports = function (connection) {
         `SELECT ${C.invNo} AS invNo, ${C.dSrNo} AS srNo, ${C.dPanel} AS panelNo,
                 ${C.dDesc} AS descr, ${C.dUnit} AS unit,
                 IFNULL(${C.dQty},0) AS qty, IFNULL(${C.dRate},0) AS rate,
-                ROUND(IFNULL(${C.dQty},0) * IFNULL(${C.dRate},0), 2) AS amount
+                IFNULL(${C.dDisc},0) AS disc,
+                ROUND(${LINE_TAXABLE}, 2) AS amount
            FROM ${C.dtl}
           WHERE ${C.invNo} IN (?)
           ORDER BY FIELD(${C.invNo}, ?), ${C.dSrNo}`,
@@ -149,8 +163,11 @@ module.exports = function (connection) {
 
       // Validate invoices belong to the customer + compute totals from the source invoices
       const [chk] = await conn.query(
-        `SELECT ${C.invNo} AS invNo, IFNULL(${C.taxable},0) t, IFNULL(${C.vat},0) v, IFNULL(${C.net},0) n
-           FROM ${C.hdr} WHERE ${C.cusCode} = ? AND ${C.invNo} IN (?)`,
+        `SELECT h.${C.invNo} AS invNo,
+                IFNULL(t.taxable,0) t, IFNULL(t.vat,0) v, IFNULL(t.taxable,0) + IFNULL(t.vat,0) n
+           FROM ${C.hdr} h
+           LEFT JOIN ${INV_TOTALS} t ON t.INV_NO = h.${C.invNo}
+          WHERE h.${C.cusCode} = ? AND h.${C.invNo} IN (?)`,
         [cusCode, invNos]
       );
       if (chk.length !== invNos.length) {
