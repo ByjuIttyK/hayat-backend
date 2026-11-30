@@ -117,6 +117,34 @@ module.exports = function (connection) {
     }
   });
 
+  // List of combined invoices — ?from=yyyy-mm-dd&to=yyyy-mm-dd (defaults to ac_period)
+  router.get("/cons-inv-list", async (req, res) => {
+    try {
+      let { from, to } = req.query;
+      if (!from || !to) {
+        const [[p]] = await db.query(
+          `SELECT DATE_FORMAT(START_DATE,'%Y-%m-%d') AS s, DATE_FORMAT(END_DATE,'%Y-%m-%d') AS e FROM ac_period LIMIT 1`
+        );
+        from = from || p?.s || "1900-01-01";
+        to = to || p?.e || "2999-12-31";
+      }
+      const [rows] = await db.query(
+        `SELECT CONS_NO AS consNo, CONS_REF AS consRef,
+                DATE_FORMAT(CONS_DATE,'%d/%m/%Y') AS consDate,
+                CUS_CODE AS cusCode, CUST_NAME AS custName, INVOICES AS invoices,
+                TOT_TAXABLE AS taxable, TOT_VAT AS vat, TOT_NET AS net, CREATED_BY AS createdBy
+           FROM v_cons_inv_list
+          WHERE CONS_DATE BETWEEN ? AND ?
+          ORDER BY CONS_NO DESC`,
+        [from, to]
+      );
+      res.json({ from, to, rows });
+    } catch (e) {
+      console.error("cons-inv-list", e);
+      res.status(500).json({ error: e.message });
+    }
+  });
+
   // Load one combined invoice (EDIT / VIEW)
   router.get("/cons-inv/:consNo", async (req, res) => {
     try {
