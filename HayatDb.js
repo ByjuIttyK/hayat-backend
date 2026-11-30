@@ -8004,3 +8004,5 @@ gitTypesApi = require("./routes/gitTypesApi"); app.use("/api", gitTypesApi(conne
 // 
 const glLovApi = require("./routes/glLovApi");
 app.use("/api", glLovApi(connection));
+//
+app.use("/api", require("./routes/dashFlipRoutes")(connection));
