@@ -8006,3 +8006,6 @@ const glLovApi = require("./routes/glLovApi");
 app.use("/api", glLovApi(connection));
 //
 app.use("/api", require("./routes/dashFlipRoutes")(connection));
+//
+const consInvoiceRoutes = require("./routes/consInvoice");
+  app.use("/api", consInvoiceRoutes(connection));

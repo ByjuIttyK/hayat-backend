@@ -1,0 +1,237 @@
+// routes/consInvoice.js
+// Consolidated Invoice (print-only) — groups Fabrication Invoices of one customer.
+// Register in HayatDb.js:
+//   const consInvoiceRoutes = require("./routes/consInvoice");
+//   app.use("/api", consInvoiceRoutes(connection));
+
+const express = require("express");
+
+// ---------------------------------------------------------------------------
+// COLUMN MAP — the only place to adjust if a fab_inv_* column name differs.
+// ---------------------------------------------------------------------------
+const C = {
+  hdr: "fab_inv_hdr",
+  dtl: "fab_inv_dtl",
+  // header
+  invNo: "INV_NO",
+  invDate: "INV_DATE",
+  cusCode: "CUST_CODE",
+  jobNo: "JOB_NO",
+  lpoNo: "LPO_NO",
+  taxable: "TAXABLE_AMT", // invoice taxable value (after contract % and discount)
+  vat: "VAT_AMT",
+  net: "NET_AMT",
+  // detail
+  dSrNo: "SR_NO",
+  dPanel: "PANEL_NO",
+  dDesc: "DESCRIPTION",
+  dUnit: "UNIT",
+  dQty: "INV_QTY",
+  dRate: "INV_RATE",
+};
+
+const MAX_RETRY = 5;
+
+module.exports = function (connection) {
+  const router = express.Router();
+  const db = connection.promise();
+
+  const userOf = (req) =>
+    String(req.user?.user_name || req.user?.username || req.user?.USER_ID || "").slice(0, 30);
+
+  // Customers who have at least one fabrication invoice
+  router.get("/cons-inv/customers", async (req, res) => {
+    try {
+      const [rows] = await db.query(
+        `SELECT DISTINCT c.cust_code AS code, c.cust_name AS name
+           FROM ${C.hdr} h
+           JOIN cus_mst c ON c.cust_code = h.${C.cusCode}
+          ORDER BY c.cust_name`
+      );
+      res.json(rows);
+    } catch (e) {
+      console.error("cons-inv/customers", e);
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // Invoices of a customer that are free, or already in THIS combined invoice
+  router.get("/cons-inv/invoices/:cusCode", async (req, res) => {
+    const consNo = Number(req.query.consNo || 0);
+    try {
+      const [rows] = await db.query(
+        `SELECT h.${C.invNo} AS invNo,
+                DATE_FORMAT(h.${C.invDate}, '%d/%m/%Y') AS invDate,
+                h.${C.jobNo}  AS jobNo,
+                h.${C.lpoNo}  AS lpoNo,
+                IFNULL(h.${C.taxable},0) AS taxable,
+                IFNULL(h.${C.vat},0)     AS vat,
+                IFNULL(h.${C.net},0)     AS net
+           FROM ${C.hdr} h
+           LEFT JOIN cons_inv_dtl d ON d.INV_NO = h.${C.invNo}
+          WHERE h.${C.cusCode} = ?
+            AND (d.CONS_NO IS NULL OR d.CONS_NO = ?)
+          ORDER BY h.${C.invDate}, h.${C.invNo}`,
+        [req.params.cusCode, consNo]
+      );
+      res.json(rows);
+    } catch (e) {
+      console.error("cons-inv/invoices", e);
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // Lines of the selected invoices, in the given order
+  router.post("/cons-inv/lines", async (req, res) => {
+    const invNos = Array.isArray(req.body?.invNos) ? req.body.invNos : [];
+    if (!invNos.length) return res.json([]);
+    try {
+      const [rows] = await db.query(
+        `SELECT ${C.invNo} AS invNo, ${C.dSrNo} AS srNo, ${C.dPanel} AS panelNo,
+                ${C.dDesc} AS descr, ${C.dUnit} AS unit,
+                IFNULL(${C.dQty},0) AS qty, IFNULL(${C.dRate},0) AS rate,
+                ROUND(IFNULL(${C.dQty},0) * IFNULL(${C.dRate},0), 2) AS amount
+           FROM ${C.dtl}
+          WHERE ${C.invNo} IN (?)
+          ORDER BY FIELD(${C.invNo}, ?), ${C.dSrNo}`,
+        [invNos, invNos]
+      );
+      res.json(rows);
+    } catch (e) {
+      console.error("cons-inv/lines", e);
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // Load one combined invoice (EDIT / VIEW)
+  router.get("/cons-inv/:consNo", async (req, res) => {
+    try {
+      const [[hdr]] = await db.query(
+        `SELECT h.*, DATE_FORMAT(h.CONS_DATE, '%d/%m/%Y') AS CONS_DATE_DMY, c.cust_name AS CUST_NAME
+           FROM cons_inv_hdr h LEFT JOIN cus_mst c ON c.cust_code = h.CUS_CODE
+          WHERE h.CONS_NO = ?`,
+        [req.params.consNo]
+      );
+      if (!hdr) return res.status(404).json({ error: "Combined invoice not found" });
+      const [dtl] = await db.query(
+        `SELECT INV_NO FROM cons_inv_dtl WHERE CONS_NO = ? ORDER BY SEQ`,
+        [req.params.consNo]
+      );
+      res.json({ hdr, invNos: dtl.map((r) => r.INV_NO) });
+    } catch (e) {
+      console.error("cons-inv/get", e);
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // Company details for the printout
+  router.get("/cons-inv-company", async (_req, res) => {
+    try {
+      const [[row]] = await db.query(`SELECT * FROM company LIMIT 1`);
+      res.json(row || {});
+    } catch (e) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // Save — body: { mode: 'ADD'|'EDIT', consNo, consDate (yyyy-mm-dd), cusCode, viewMode, remarks, invNos[] }
+  router.post("/save-consinv", async (req, res) => {
+    const { mode, consDate, cusCode, viewMode, remarks } = req.body || {};
+    const invNos = Array.isArray(req.body?.invNos) ? req.body.invNos.map(String) : [];
+    if (!cusCode) return res.status(400).json({ error: "Select a customer" });
+    if (!consDate) return res.status(400).json({ error: "Enter the date" });
+    if (invNos.length < 1) return res.status(400).json({ error: "Select at least one invoice" });
+    const user = userOf(req);
+
+    let conn;
+    try {
+      conn = await db.getConnection();
+
+      // Validate invoices belong to the customer + compute totals from the source invoices
+      const [chk] = await conn.query(
+        `SELECT ${C.invNo} AS invNo, IFNULL(${C.taxable},0) t, IFNULL(${C.vat},0) v, IFNULL(${C.net},0) n
+           FROM ${C.hdr} WHERE ${C.cusCode} = ? AND ${C.invNo} IN (?)`,
+        [cusCode, invNos]
+      );
+      if (chk.length !== invNos.length) {
+        const ok = new Set(chk.map((r) => String(r.invNo)));
+        const bad = invNos.filter((x) => !ok.has(x));
+        return res.status(400).json({ error: `Not invoices of this customer: ${bad.join(", ")}` });
+      }
+      const tot = chk.reduce(
+        (a, r) => ({ t: a.t + Number(r.t), v: a.v + Number(r.v), n: a.n + Number(r.n) }),
+        { t: 0, v: 0, n: 0 }
+      );
+
+      let consNo = Number(req.body.consNo || 0);
+
+      for (let attempt = 1; attempt <= MAX_RETRY; attempt++) {
+        await conn.beginTransaction();
+        try {
+          if (mode === "ADD") {
+            const [[m]] = await conn.query(
+              `SELECT IFNULL(MAX(CONS_NO),0) + 1 AS nxt FROM cons_inv_hdr`
+            );
+            consNo = m.nxt;
+            await conn.query(
+              `INSERT INTO cons_inv_hdr
+                 (CONS_NO, CONS_DATE, CUS_CODE, VIEW_MODE, REMARKS, TOT_TAXABLE, TOT_VAT, TOT_NET, CREATED_BY, CREATED_ON)
+               VALUES (?,?,?,?,?,?,?,?,?,NOW())`,
+              [consNo, consDate, cusCode, viewMode === "M" ? "M" : "D", remarks || null, tot.t, tot.v, tot.n, user]
+            );
+          } else {
+            const [u] = await conn.query(
+              `UPDATE cons_inv_hdr
+                  SET CONS_DATE=?, CUS_CODE=?, VIEW_MODE=?, REMARKS=?, TOT_TAXABLE=?, TOT_VAT=?, TOT_NET=?,
+                      LAST_EDITED_BY=?, LAST_EDITED_ON=NOW()
+                WHERE CONS_NO=?`,
+              [consDate, cusCode, viewMode === "M" ? "M" : "D", remarks || null, tot.t, tot.v, tot.n, user, consNo]
+            );
+            if (!u.affectedRows) throw Object.assign(new Error("Combined invoice not found"), { http: 404 });
+            await conn.query(`DELETE FROM cons_inv_dtl WHERE CONS_NO = ?`, [consNo]);
+          }
+
+          const vals = invNos.map((inv, i) => [consNo, i + 1, inv]);
+          await conn.query(`INSERT INTO cons_inv_dtl (CONS_NO, SEQ, INV_NO) VALUES ?`, [vals]);
+
+          await conn.commit();
+          return res.json({ success: true, consNo, consRef: `CINV/${String(consNo).padStart(4, "0")}` });
+        } catch (err) {
+          await conn.rollback();
+          if (err.code === "ER_DUP_ENTRY" && /uk_cons_inv_dtl_inv/.test(err.message)) {
+            const m = err.message.match(/Duplicate entry '([^']+)'/);
+            return res.status(409).json({
+              error: `Invoice ${m ? m[1] : ""} is already in another combined invoice`,
+            });
+          }
+          if (mode === "ADD" && err.code === "ER_DUP_ENTRY" && attempt < MAX_RETRY) continue; // number clash → retry
+          throw err;
+        }
+      }
+    } catch (e) {
+      console.error("save-consinv", e);
+      res.status(e.http || 500).json({ error: e.message });
+    } finally {
+      if (conn) conn.release();
+    }
+  });
+
+  router.delete("/cons-inv/:consNo", async (req, res) => {
+    let conn;
+    try {
+      conn = await db.getConnection();
+      await conn.beginTransaction();
+      await conn.query(`DELETE FROM cons_inv_dtl WHERE CONS_NO = ?`, [req.params.consNo]);
+      await conn.query(`DELETE FROM cons_inv_hdr WHERE CONS_NO = ?`, [req.params.consNo]);
+      await conn.commit();
+      res.json({ success: true });
+    } catch (e) {
+      if (conn) await conn.rollback();
+      res.status(500).json({ error: e.message });
+    } finally {
+      if (conn) conn.release();
+    }
+  });
+
+  return router;
+};
