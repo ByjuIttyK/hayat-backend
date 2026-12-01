@@ -126,6 +126,15 @@ function buildLedger({ emp, revs, unpaid, pays, runs, to, lsAc, restate = true }
     if (inWin && !carried) carried = { days: balDays, amt: balAmt };
 
     if (x.type === "R" && inWin) {
+      // memo line on the date the basic actually changed (no amount — the provisions carry it)
+      const ob = n(x.rev.OLD_AMT), nb = n(x.rev.NEW_AMT);
+      const since = lastPayIdx >= 0 ? `after the payment of ${dmy(ev[lastPayIdx].date)}` : `from ${dmy(accrFrom)}`;
+      rows.push({
+        date: x.date, kind: "B", rev: x.rev.REV_NO,
+        particulars: `Basic revised ${ob.toFixed(2)} → ${nb.toFixed(2)} w.e.f. ${dmy(x.date)} (rate ${rateOf(ob).toFixed(2)} → ${rateOf(nb).toFixed(2)})`
+          + ` — provisions ${since} shown at ${finalRate.toFixed(2)}`,
+        ref: x.rev.REV_NO, basic: nb, rate: rateOf(nb), days: null, provided: null, paid: null, advance: null, balDays, balance: balAmt,
+      });
       // provisions in the window are already at the latest rate — only the balance brought in is revalued
       if (carriedDone) return;
       carriedDone = true;
@@ -171,7 +180,7 @@ function buildLedger({ emp, revs, unpaid, pays, runs, to, lsAc, restate = true }
       basic = nb; rate = nr; balAmt = target;
       rows.push({
         date: x.date, kind: "R", rev: x.rev.REV_NO,
-        particulars: `Revaluation — basic ${n(x.rev.OLD_AMT).toFixed(2)} → ${nb.toFixed(2)} on ${r2(balDays)} days`,
+        particulars: `Revaluation — basic ${n(x.rev.OLD_AMT).toFixed(2)} → ${nb.toFixed(2)} w.e.f. ${dmy(x.date)} on ${r2(balDays)} days`,
         ref: x.rev.REV_NO, basic, rate, days: null, provided: adj, paid: null, advance: null, balDays, balance: balAmt,
       });
     } else if (x.type === "A") {
@@ -223,7 +232,11 @@ function buildLedger({ emp, revs, unpaid, pays, runs, to, lsAc, restate = true }
   if (rate > 0 && Math.abs(r2(balDays * rate) - balAmt) > 1) {
     warnings.push(`Balance ${balAmt.toFixed(2)} differs from ${r2(balDays)} days × ${rate.toFixed(2)} — a voucher was paid at a rate other than the current basic`);
   }
-  return { start, accrFrom, end, daysPa, opening, rows, rate, basic, lastRun, warnings, lsPaid };
+  // basic revisions in force up to the To date, for the profile card
+  const revisions = revs.filter((r) => r.APPLY_FROM <= end).map((r) => ({
+    revNo: r.REV_NO, from: r.APPLY_FROM, oldBasic: n(r.OLD_AMT), newBasic: n(r.NEW_AMT),
+  }));
+  return { start, accrFrom, end, daysPa, opening, rows, rate, basic, lastRun, warnings, lsPaid, revisions };
 }
 
 /** rows from `from` on, with everything earlier folded into a brought-forward line */
@@ -379,7 +392,7 @@ module.exports = function (connection) {
         success: true,
         emp: { ...emp, LS_AC: lsAc, LS_AC_HEAD: ac ? ac.ACC_HEAD : "" },
         start: L.start, accrFrom: L.accrFrom, end: L.end, from: rows[0].date, to,
-        daysPa: L.daysPa, basicNow: L.basic, rateNow: L.rate,
+        daysPa: L.daysPa, basicNow: L.basic, rateNow: L.rate, revisions: L.revisions,
         rows, totals, gl, warnings: [...warn, ...L.warnings],
       });
     } catch (e) {
