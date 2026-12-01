@@ -159,24 +159,20 @@ module.exports = function (connection) {
         `SELECT INV_NO FROM cons_inv_dtl WHERE CONS_NO = ? ORDER BY SEQ`,
         [req.params.consNo]
       );
-      res.json({ hdr, invNos: dtl.map((r) => r.INV_NO) });
+      // descriptions edited on this consolidated invoice (fabrication invoices unchanged)
+      const [descs] = await db.query(
+        `SELECT INV_NO, SR_NO, DESCR FROM cons_inv_desc WHERE CONS_NO = ?`,
+        [req.params.consNo]
+      );
+      res.json({ hdr, invNos: dtl.map((r) => r.INV_NO), descs });
     } catch (e) {
       console.error("cons-inv/get", e);
       res.status(500).json({ error: e.message });
     }
   });
 
-  // Company details for the printout
-  router.get("/cons-inv-company", async (_req, res) => {
-    try {
-      const [[row]] = await db.query(`SELECT * FROM company LIMIT 1`);
-      res.json(row || {});
-    } catch (e) {
-      res.status(500).json({ error: e.message });
-    }
-  });
-
-  // Save — body: { mode: 'ADD'|'EDIT', consNo, consDate (yyyy-mm-dd), cusCode, viewMode, remarks, invNos[] }
+  // Save — body: { mode: 'ADD'|'EDIT', consNo, consDate (yyyy-mm-dd), cusCode, viewMode, remarks, invNos[],
+  //                descs[]: { invNo, srNo, descr } — edited line descriptions }
   router.post("/save-consinv", async (req, res) => {
     const { mode, consDate, cusCode, viewMode, remarks } = req.body || {};
     const invNos = Array.isArray(req.body?.invNos) ? req.body.invNos.map(String) : [];
@@ -184,6 +180,10 @@ module.exports = function (connection) {
     if (!consDate) return res.status(400).json({ error: "Enter the date" });
     if (invNos.length < 1) return res.status(400).json({ error: "Select at least one invoice" });
     const user = userOf(req);
+    const invSet = new Set(invNos);
+    const descs = (Array.isArray(req.body?.descs) ? req.body.descs : [])
+      .map((d) => ({ invNo: String(d?.invNo ?? ""), srNo: String(d?.srNo ?? ""), descr: String(d?.descr ?? "") }))
+      .filter((d) => d.invNo && d.srNo && invSet.has(d.invNo));
 
     let conn;
     try {
@@ -234,10 +234,17 @@ module.exports = function (connection) {
             );
             if (!u.affectedRows) throw Object.assign(new Error("Combined invoice not found"), { http: 404 });
             await conn.query(`DELETE FROM cons_inv_dtl WHERE CONS_NO = ?`, [consNo]);
+            await conn.query(`DELETE FROM cons_inv_desc WHERE CONS_NO = ?`, [consNo]);
           }
 
           const vals = invNos.map((inv, i) => [consNo, i + 1, inv]);
           await conn.query(`INSERT INTO cons_inv_dtl (CONS_NO, SEQ, INV_NO) VALUES ?`, [vals]);
+          if (descs.length) {
+            await conn.query(
+              `INSERT INTO cons_inv_desc (CONS_NO, INV_NO, SR_NO, DESCR) VALUES ?`,
+              [descs.map((d) => [consNo, d.invNo, d.srNo, d.descr])]
+            );
+          }
 
           await conn.commit();
           return res.json({ success: true, consNo, consRef: `CINV/${String(consNo).padStart(4, "0")}` });
@@ -267,6 +274,7 @@ module.exports = function (connection) {
       conn = await db.getConnection();
       await conn.beginTransaction();
       await conn.query(`DELETE FROM cons_inv_dtl WHERE CONS_NO = ?`, [req.params.consNo]);
+      await conn.query(`DELETE FROM cons_inv_desc WHERE CONS_NO = ?`, [req.params.consNo]);
       await conn.query(`DELETE FROM cons_inv_hdr WHERE CONS_NO = ?`, [req.params.consNo]);
       await conn.commit();
       res.json({ success: true });
