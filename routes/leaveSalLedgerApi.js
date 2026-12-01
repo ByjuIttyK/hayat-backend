@@ -13,6 +13,11 @@
 //              revisions (sal_rev_hdr / sal_rev_dtl ITEM_TYPE 'B', from APPLY_FROM), else payroll_mst
 //   Revaluation  when basic changes: balance days × (new rate − old rate), so the balance is always
 //              balance days × current rate
+//   Restated (01-Dec-2026)  provision is retrospective up to the last leave salary payment:
+//              every monthly provision after the last L/E payment (or after Last Leave Sal. Paid On)
+//              is shown at the latest basic in force on the To date. The balance brought into that
+//              window (opening / left after the last payment) is revalued once, on the first revision
+//              date in the window. Rows up to the last payment keep the rate of their time.
 //   Paid (Dr)  leave_sal_pay L (leave salary, gross AMOUNT) and E (encashment)
 //   Advance    leave_sal_pay A — memo column only, balance not touched
 //   Posted     provision rows up to the as-on date of the employee's last posted EosbProv leave salary run
@@ -51,7 +56,7 @@ const rateOf = (basic) => r2(n(basic) * 12 / 365);
  * pays: leave_sal_pay rows [{ LS_NO, LS_TYPE, LS_DT, LEAVE_NO, DAYS, DAILY_RATE, AMOUNT, ADV_ADJ, DR_ACC_CODE }]
  * runs: posted leave salary runs of the employee [{ PROV_NO, AS_ON_DT, VCHR_NO }] sorted by AS_ON_DT
  */
-function buildLedger({ emp, revs, unpaid, pays, runs, to, lsAc }) {
+function buildLedger({ emp, revs, unpaid, pays, runs, to, lsAc, restate = true }) {
   const warnings = [];
   const lsPaid = isIso(emp.LAST_LEAVE_SAL_DT) && (!emp.APPT_DT || emp.LAST_LEAVE_SAL_DT >= emp.APPT_DT)
     ? emp.LAST_LEAVE_SAL_DT : null;
@@ -95,6 +100,14 @@ function buildLedger({ emp, revs, unpaid, pays, runs, to, lsAc }) {
   }
   ev.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.ord - b.ord));
 
+  // restate window: everything after the last leave salary / encashment payment (advances don't count)
+  let lastPayIdx = -1;
+  ev.forEach((x, i) => { if (x.type === "P" && x.pay.LS_TYPE !== "A") lastPayIdx = i; });
+  const finalBasic = basicOn(end >= start ? end : start);
+  const finalRate = rateOf(finalBasic);
+  let carried = null;          // { days, amt } balance brought into the window
+  let carriedDone = false;     // carried balance revalued once
+
   let basic = basicOn(accrFrom <= end ? accrFrom : start);
   let rate = rateOf(basic);
   let balAmt = opening;
@@ -108,11 +121,51 @@ function buildLedger({ emp, revs, unpaid, pays, runs, to, lsAc }) {
     balDays, balance: balAmt,
   }];
 
-  for (const x of ev) {
+  ev.forEach((x, i) => {
+    const inWin = restate && i > lastPayIdx;
+    if (inWin && !carried) carried = { days: balDays, amt: balAmt };
+
+    if (x.type === "R" && inWin) {
+      // provisions in the window are already at the latest rate — only the balance brought in is revalued
+      if (carriedDone) return;
+      carriedDone = true;
+      const oldBasic = basic;
+      basic = finalBasic; rate = finalRate;
+      const target = r2(carried.days * finalRate);
+      const adj = r2(target - carried.amt);
+      if (!adj) return;
+      balAmt = r2(balAmt + adj);
+      const refs = revs.filter((r) => r.APPLY_FROM >= x.date && r.APPLY_FROM <= end).map((r) => r.REV_NO);
+      rows.push({
+        date: x.date, kind: "R", rev: x.rev.REV_NO,
+        particulars: `Revaluation — basic ${n(oldBasic).toFixed(2)} → ${finalBasic.toFixed(2)} on ${r2(carried.days)} days brought forward`,
+        ref: refs.join(", "), basic, rate, days: null, provided: adj, paid: null, advance: null, balDays, balance: balAmt,
+      });
+      return;
+    }
+
+    if (x.type === "A" && inWin) {
+      const tb = basicOn(x.s);
+      const tr = rateOf(tb);                                     // rate of its time, for reference
+      const amt = r2(x.earned * finalRate);
+      balDays = r4(balDays + x.earned);
+      balAmt = r2(balAmt + amt);
+      const part = x.full ? `Provision ${monName(x.m)}` : `Provision ${monName(x.m)} (${dmy(x.s).slice(0, 5)}–${dmy(x.e).slice(0, 5)})`;
+      const row = {
+        date: x.date, kind: "A",
+        particulars: x.off ? `${part} · ${x.off} day${x.off > 1 ? "s" : ""} unpaid leave` : part,
+        ref: x.offLeaves.join(", "), basic: finalBasic, rate: finalRate, days: x.earned, provided: amt, paid: null, advance: null,
+        balDays, balance: balAmt, unpaidDays: x.off || 0,
+      };
+      if (tr !== finalRate) Object.assign(row, { restated: true, origBasic: tb, origRate: tr, origProvided: r2(x.earned * tr) });
+      rows.push(row);
+      return;
+    }
+
     if (x.type === "R") {
       const nb = n(x.rev.NEW_AMT);
       const nr = rateOf(nb);
-      if (nr === rate) { basic = nb; continue; }
+      if (nr === rate) { basic = nb; return; }
       const target = r2(balDays * nr);
       const adj = r2(target - balAmt);
       basic = nb; rate = nr; balAmt = target;
@@ -142,7 +195,7 @@ function buildLedger({ emp, revs, unpaid, pays, runs, to, lsAc }) {
           ref: p.LS_NO, basic: null, rate: null, days: null, provided: null, paid: null, advance: r2(p.AMOUNT),
           balDays, balance: balAmt,
         });
-        continue;
+        return;
       }
       const days = n(p.DAYS);
       balDays = r4(balDays - days);
@@ -156,14 +209,16 @@ function buildLedger({ emp, revs, unpaid, pays, runs, to, lsAc }) {
         balDays, balance: balAmt, drAc: p.DR_ACC_CODE || "", otherAc: !!otherAc,
       });
     }
-  }
+  });
+  if (restate && ev.length > lastPayIdx + 1) { basic = finalBasic; rate = finalRate; }
 
   // posted: provision / revaluation rows up to the as-on date of a posted run
   const lastRun = runs.length ? runs[runs.length - 1] : null;
   for (const r of rows) {
     if (r.kind !== "A" && r.kind !== "R") continue;
     const run = runs.find((x) => x.AS_ON_DT >= r.date);
-    r.posted = run ? `LSAL-${run.PROV_NO}` : "";
+    // * = posted at the rate of its time; the top-up to the latest basic is still to be posted
+    r.posted = run ? `LSAL-${run.PROV_NO}${r.restated ? "*" : ""}` : "";
   }
   if (rate > 0 && Math.abs(r2(balDays * rate) - balAmt) > 1) {
     warnings.push(`Balance ${balAmt.toFixed(2)} differs from ${r2(balDays)} days × ${rate.toFixed(2)} — a voucher was paid at a rate other than the current basic`);
@@ -303,10 +358,15 @@ module.exports = function (connection) {
           [lsAc, to]
         );
         const asOn = L.lastRun ? L.lastRun.AS_ON_DT : null;
-        // provided / revalued after the last posted run (whole ledger, not only the rows shown)
-        const unposted = r2(L.rows.filter((r) => (r.kind === "A" || r.kind === "R") && (!asOn || r.date > asOn))
+        // the runs posted at the rate of their time, so the G/L follows the ledger WITHOUT restating:
+        // expected G/L = that ledger's balance less what it provided after the last posted run.
+        // unposted = restated balance − expected (later provisions + the top-up to the latest basic)
+        const P = buildLedger({ emp, revs, unpaid, pays, runs, to, lsAc, restate: false });
+        const pBal = P.rows.length ? n(P.rows[P.rows.length - 1].balance) : 0;
+        const pUnposted = r2(P.rows.filter((r) => (r.kind === "A" || r.kind === "R") && (!asOn || r.date > asOn))
           .reduce((t, r) => t + n(r.provided), 0));
-        const expected = r2(totals.balance - unposted);
+        const expected = r2(pBal - pUnposted);
+        const unposted = r2(totals.balance - expected);
         const otherAcPaid = r2(L.rows.filter((r) => r.kind === "P" && r.otherAc).reduce((t, r) => t + n(r.paid), 0));
         gl = {
           acc: lsAc, head: ac.ACC_HEAD || "", balance: r2(b.BAL), asOf: to,
