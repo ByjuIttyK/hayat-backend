@@ -4824,7 +4824,7 @@ app.get("/api/purchaseHdr/:vch", function (req, res) {
       if (err) {
         throw err;
       } else {
-          console.log("Purchase header", result.rows);
+        console.log("Purchase header", result.rows);
         res.json(result);
         console.log("PURCHASE_HDR", result)
       }
@@ -8008,4 +8008,7 @@ app.use("/api", glLovApi(connection));
 app.use("/api", require("./routes/dashFlipRoutes")(connection));
 //
 const consInvoiceRoutes = require("./routes/consInvoice");
-  app.use("/api", consInvoiceRoutes(connection));
+app.use("/api", consInvoiceRoutes(connection));
+//
+const offerLetterApi = require("./routes/offerLetterApi");
+app.use("/api", offerLetterApi(connection));
