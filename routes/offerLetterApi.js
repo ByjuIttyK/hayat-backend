@@ -42,6 +42,27 @@ module.exports = function (connection) {
 
   const str = (v, len) => (v === undefined || v === null || v === "" ? null : String(v).slice(0, len));
 
+  // next Ref No for a year: OFR/<year>/<serial>
+  const nextRef = async (db, year) => {
+    const [[rs]] = await db.query(
+      `SELECT IFNULL(MAX(CAST(SUBSTRING_INDEX(REF_NO, '/', -1) AS UNSIGNED)), 0) + 1 AS NEXT_SR
+         FROM offer_letter_hdr WHERE REF_NO LIKE ?`,
+      [`${REF_PREFIX}/${year}/%`]
+    );
+    return `${REF_PREFIX}/${year}/${String(rs.NEXT_SR).padStart(4, "0")}`;
+  };
+
+  // provisional Ref No shown on a new letter (the final one is taken at save)
+  router.get("/offer-letter-next-ref", async (req, res) => {
+    const year = /^\d{4}/.test(String(req.query.date || "")) ? String(req.query.date).slice(0, 4) : String(new Date().getFullYear());
+    try {
+      res.json({ REF_NO: await nextRef(pool, year) });
+    } catch (err) {
+      console.error("offer-letter-next-ref:", err);
+      res.status(500).json({ error: err.message });
+    }
+  });
+
   // ---------------- company (letter defaults) ----------------
   router.get("/offer-letter-company", async (req, res) => {
     try {
@@ -198,14 +219,7 @@ module.exports = function (connection) {
             "SELECT IFNULL(MAX(OFFER_NO), 0) + 1 AS NEXT_NO FROM offer_letter_hdr"
           );
           const offerNo = m.NEXT_NO;
-          const year = String(fields.OFFER_DATE).slice(0, 4);
-          const like = `${REF_PREFIX}/${year}/%`;
-          const [[rs]] = await conn.query(
-            `SELECT IFNULL(MAX(CAST(SUBSTRING_INDEX(REF_NO, '/', -1) AS UNSIGNED)), 0) + 1 AS NEXT_SR
-               FROM offer_letter_hdr WHERE REF_NO LIKE ?`,
-            [like]
-          );
-          const refNo = `${REF_PREFIX}/${year}/${String(rs.NEXT_SR).padStart(4, "0")}`;
+          const refNo = await nextRef(conn, String(fields.OFFER_DATE).slice(0, 4));
           const row = {
             ...fields,
             REF_NO: refNo,
