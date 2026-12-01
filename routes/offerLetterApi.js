@@ -122,21 +122,71 @@ module.exports = function (connection) {
   });
 
   // ---------------- offer letters ----------------
+  // list: ?q=text&from=yyyy-mm-dd&to=yyyy-mm-dd
   router.get("/offer-letter-list", async (req, res) => {
     const q = `%${(req.query.q || "").trim()}%`;
+    const where = ["(h.CAND_NAME LIKE ? OR h.DESIGNATION LIKE ? OR h.REF_NO LIKE ? OR CAST(h.OFFER_NO AS CHAR) LIKE ?)"];
+    const args = [q, q, q, q];
+    const isDate = (d) => /^\d{4}-\d{2}-\d{2}$/.test(String(d || ""));
+    if (isDate(req.query.from)) { where.push("h.OFFER_DATE >= ?"); args.push(req.query.from); }
+    if (isDate(req.query.to)) { where.push("h.OFFER_DATE <= ?"); args.push(req.query.to); }
     try {
       const [rows] = await pool.query(
-        `SELECT OFFER_NO, DATE_FORMAT(OFFER_DATE, '%d/%m/%Y') AS OFFER_DATE, CAND_NAME, NATIONALITY,
-                DESIGNATION, TOTAL_SAL, STATUS
-           FROM offer_letter_hdr
-          WHERE CAND_NAME LIKE ? OR DESIGNATION LIKE ? OR CAST(OFFER_NO AS CHAR) LIKE ?
-          ORDER BY OFFER_NO DESC
-          LIMIT 300`,
-        [q, q, q]
+        `SELECT h.OFFER_NO, h.REF_NO, DATE_FORMAT(h.OFFER_DATE, '%d/%m/%Y') AS OFFER_DATE,
+                h.CAND_NAME, h.NATIONALITY, h.DESIGNATION, h.BASIC_SAL, h.ALLOW_AMT, h.TOTAL_SAL, h.STATUS,
+                DATE_FORMAT(h.ACCEPTED_ON, '%d/%m/%Y') AS ACCEPTED_ON,
+                DATE_FORMAT(h.EXP_JOIN_DATE, '%d/%m/%Y') AS EXP_JOIN_DATE,
+                h.STATUS_REMARKS, h.STATUS_BY, h.EMP_CODE, h.CREATED_BY
+           FROM offer_letter_hdr h
+          WHERE ${where.join(" AND ")}
+          ORDER BY h.OFFER_DATE DESC, h.OFFER_NO DESC
+          LIMIT 2000`,
+        args
       );
       res.json(rows);
     } catch (err) {
       console.error("offer-letter-list:", err);
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // status change: ISSUE (D->I), ACCEPT / DECLINE (D,I -> A / R), REVOKE (A,R -> I)
+  router.post("/offer-letter-status", async (req, res) => {
+    const { OFFER_NO, action, ACCEPTED_ON, EXP_JOIN_DATE, REMARKS } = req.body || {};
+    const rules = {
+      ISSUE: { from: ["D"], to: "I" },
+      ACCEPT: { from: ["D", "I"], to: "A" },
+      DECLINE: { from: ["D", "I"], to: "R" },
+      REVOKE: { from: ["A", "R"], to: "I" },
+    };
+    const rule = rules[String(action || "").toUpperCase()];
+    if (!rule) return res.status(400).json({ error: "Unknown action" });
+    const isDate = (d) => /^\d{4}-\d{2}-\d{2}$/.test(String(d || ""));
+    if ((rule.to === "A" || rule.to === "R") && !isDate(ACCEPTED_ON))
+      return res.status(400).json({ error: "Enter the date of the candidate's reply" });
+    try {
+      const [[cur]] = await pool.query("SELECT STATUS FROM offer_letter_hdr WHERE OFFER_NO = ?", [OFFER_NO]);
+      if (!cur) return res.status(404).json({ error: "Offer letter not found" });
+      if (!rule.from.includes(cur.STATUS))
+        return res.status(400).json({ error: `Not allowed for a letter in status ${cur.STATUS}` });
+      const replied = rule.to === "A" || rule.to === "R";
+      await pool.query(
+        `UPDATE offer_letter_hdr
+            SET STATUS = ?, ACCEPTED_ON = ?, EXP_JOIN_DATE = ?, STATUS_REMARKS = ?,
+                STATUS_BY = ?, STATUS_ON = NOW()
+          WHERE OFFER_NO = ?`,
+        [
+          rule.to,
+          replied ? ACCEPTED_ON : null,
+          rule.to === "A" && isDate(EXP_JOIN_DATE) ? EXP_JOIN_DATE : null,
+          str(REMARKS, 200),
+          userOf(req),
+          OFFER_NO,
+        ]
+      );
+      res.json({ success: true, STATUS: rule.to });
+    } catch (err) {
+      console.error("offer-letter-status:", err);
       res.status(500).json({ error: err.message });
     }
   });
@@ -170,7 +220,7 @@ module.exports = function (connection) {
     const fields = {
       OFFER_DATE: b.OFFER_DATE, // yyyy-mm-dd from the screen
       TMPL_CODE: str(b.TMPL_CODE, 10),
-      STATUS: str(b.STATUS, 1) || "D",
+      STATUS: "D",
       CAND_NAME: String(b.CAND_NAME).trim().slice(0, 100),
       NATIONALITY: str(b.NATIONALITY, 50),
       DESIGNATION: str(b.DESIGNATION, 100),
@@ -198,8 +248,11 @@ module.exports = function (connection) {
         const offerNo = parseInt(b.OFFER_NO, 10);
         if (!offerNo) return res.status(400).json({ error: "Offer No missing" });
         // Ref No is never changed in EDIT; keep the chips showing the stored one
-        const [[cur]] = await conn.query("SELECT REF_NO FROM offer_letter_hdr WHERE OFFER_NO = ?", [offerNo]);
+        const [[cur]] = await conn.query("SELECT REF_NO, STATUS FROM offer_letter_hdr WHERE OFFER_NO = ?", [offerNo]);
         if (!cur) return res.status(404).json({ error: "Offer letter not found" });
+        if (cur.STATUS === "A" || cur.STATUS === "R")
+          return res.status(400).json({ error: "The candidate has already replied to this letter — revoke it first to edit" });
+        delete fields.STATUS; // status is changed only from the Offer Letters list
         fields.BODY_HTML = setChip(setChip(fields.BODY_HTML, "OFFER_NO", offerNo), "REF_NO", cur.REF_NO || "");
         const cols = Object.keys(fields);
         const [r] = await conn.query(
@@ -250,6 +303,10 @@ module.exports = function (connection) {
 
   router.delete("/offer-letter/:no", async (req, res) => {
     try {
+      const [[cur]] = await pool.query("SELECT STATUS FROM offer_letter_hdr WHERE OFFER_NO = ?", [req.params.no]);
+      if (!cur) return res.status(404).json({ error: "Offer letter not found" });
+      if (cur.STATUS === "A")
+        return res.status(400).json({ error: "An accepted offer cannot be deleted — revoke the acceptance first" });
       const [r] = await pool.query("DELETE FROM offer_letter_hdr WHERE OFFER_NO = ?", [req.params.no]);
       res.json({ success: r.affectedRows > 0 });
     } catch (err) {
