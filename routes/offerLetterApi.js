@@ -4,6 +4,9 @@
 //   app.use("/api", offerLetterApi(connection));
 const express = require("express");
 
+// Automatic Ref No: OFR/<year of offer date>/<4-digit serial within the year>, e.g. OFR/2026/0001
+const REF_PREFIX = "OFR";
+
 module.exports = function (connection) {
   const router = express.Router();
   const pool = connection.promise ? connection.promise() : connection;
@@ -30,6 +33,13 @@ module.exports = function (connection) {
     const n = parseInt(v, 10);
     return isNaN(n) ? null : n;
   };
+  // put the real Offer No / Ref No into their field chips inside the saved letter text
+  const setChip = (html, key, val) =>
+    String(html || "").replace(
+      new RegExp(`(<span[^>]*data-var="${key}"[^>]*>)[^<]*(</span>)`, "g"),
+      `$1${String(val).replace(/&/g, "&amp;").replace(/</g, "&lt;")}$2`
+    );
+
   const str = (v, len) => (v === undefined || v === null || v === "" ? null : String(v).slice(0, len));
 
   // ---------------- company (letter defaults) ----------------
@@ -138,7 +148,6 @@ module.exports = function (connection) {
     const allow = num(b.ALLOW_AMT);
     const fields = {
       OFFER_DATE: b.OFFER_DATE, // yyyy-mm-dd from the screen
-      REF_NO: str(b.REF_NO, 30),
       TMPL_CODE: str(b.TMPL_CODE, 10),
       STATUS: str(b.STATUS, 1) || "D",
       CAND_NAME: String(b.CAND_NAME).trim().slice(0, 100),
@@ -167,6 +176,10 @@ module.exports = function (connection) {
       if (mode === "EDIT") {
         const offerNo = parseInt(b.OFFER_NO, 10);
         if (!offerNo) return res.status(400).json({ error: "Offer No missing" });
+        // Ref No is never changed in EDIT; keep the chips showing the stored one
+        const [[cur]] = await conn.query("SELECT REF_NO FROM offer_letter_hdr WHERE OFFER_NO = ?", [offerNo]);
+        if (!cur) return res.status(404).json({ error: "Offer letter not found" });
+        fields.BODY_HTML = setChip(setChip(fields.BODY_HTML, "OFFER_NO", offerNo), "REF_NO", cur.REF_NO || "");
         const cols = Object.keys(fields);
         const [r] = await conn.query(
           `UPDATE offer_letter_hdr SET ${cols.map((c) => `${c} = ?`).join(", ")},
@@ -175,7 +188,7 @@ module.exports = function (connection) {
           [...cols.map((c) => fields[c]), user, offerNo]
         );
         if (!r.affectedRows) return res.status(404).json({ error: "Offer letter not found" });
-        return res.json({ success: true, OFFER_NO: offerNo });
+        return res.json({ success: true, OFFER_NO: offerNo, REF_NO: cur.REF_NO });
       }
 
       for (let attempt = 1; attempt <= 5; attempt++) {
@@ -185,15 +198,28 @@ module.exports = function (connection) {
             "SELECT IFNULL(MAX(OFFER_NO), 0) + 1 AS NEXT_NO FROM offer_letter_hdr"
           );
           const offerNo = m.NEXT_NO;
-          const cols = ["OFFER_NO", ...Object.keys(fields), "CREATED_BY", "CREATED_ON"];
-          const vals = [offerNo, ...Object.values(fields), user];
+          const year = String(fields.OFFER_DATE).slice(0, 4);
+          const like = `${REF_PREFIX}/${year}/%`;
+          const [[rs]] = await conn.query(
+            `SELECT IFNULL(MAX(CAST(SUBSTRING_INDEX(REF_NO, '/', -1) AS UNSIGNED)), 0) + 1 AS NEXT_SR
+               FROM offer_letter_hdr WHERE REF_NO LIKE ?`,
+            [like]
+          );
+          const refNo = `${REF_PREFIX}/${year}/${String(rs.NEXT_SR).padStart(4, "0")}`;
+          const row = {
+            ...fields,
+            REF_NO: refNo,
+            BODY_HTML: setChip(setChip(fields.BODY_HTML, "OFFER_NO", offerNo), "REF_NO", refNo),
+          };
+          const cols = ["OFFER_NO", ...Object.keys(row), "CREATED_BY", "CREATED_ON"];
+          const vals = [offerNo, ...Object.values(row), user];
           await conn.query(
             `INSERT INTO offer_letter_hdr (${cols.join(", ")})
              VALUES (${vals.map(() => "?").join(", ")}, NOW())`,
             vals
           );
           await conn.commit();
-          return res.json({ success: true, OFFER_NO: offerNo });
+          return res.json({ success: true, OFFER_NO: offerNo, REF_NO: refNo });
         } catch (err) {
           await conn.rollback();
           if (err.code === "ER_DUP_ENTRY" && attempt < 5) continue;
