@@ -8012,3 +8012,5 @@ app.use("/api", consInvoiceRoutes(connection));
 //
 const offerLetterApi = require("./routes/offerLetterApi");
 app.use("/api", offerLetterApi(connection));
+//
+app.use("/api", require("./routes/jobPanelInvQuot")(connection));
