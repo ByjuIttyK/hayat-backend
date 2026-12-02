@@ -7,6 +7,8 @@
 //          — same as the "Total Amount" column on the Fabrication Invoice screen.
 //   quot : quotation value incl. VAT from quot_item (QTY * RATE), less the quot_hdr
 //          header discount spread over the lines (DISCOUNT / AMOUNT), plus quot_hdr.VAT_PERC.
+//   mat  : material cost from tran_acc, TRAN_TYPE '21' (store issues), debit lines,
+//          by JOB_NO and PANEL_NO — the same lines Transaction Query shows.
 //
 // Panel numbers are keyed as LPAD(TRIM(x), 4, '0') on every side, because
 // job_panels.SR_NO, quot_item.SR_NO and fab_inv_dtl.PANEL_NO hold "1", "001"
@@ -55,9 +57,22 @@ module.exports = function (connection) {
        WHERE j.JOB_NO = ?
        GROUP BY LPAD(TRIM(qi.SR_NO), 4, '0'), qh.AMOUNT, qh.DISCOUNT, qh.VAT_PERC`;
 
+    // Material cost posted to the job's W.I.P. by store issues: tran_acc TRAN_TYPE 21,
+    // debit side only (each SIV voucher is Dr W.I.P. / Cr Inventory for the same amount).
+    const matSql = `
+      SELECT LPAD(TRIM(t.PANEL_NO), 4, '0') AS PANEL_NO,
+             ROUND(SUM(CASE WHEN t.DB_CR = 'D' THEN IFNULL(t.AMOUNT, 0) ELSE 0 END), 2) AS MAT_COST
+        FROM tran_acc t
+       WHERE t.TRAN_TYPE = '21'
+         AND t.JOB_NO = ?
+         AND TRIM(IFNULL(t.PANEL_NO, '')) <> ''
+       GROUP BY LPAD(TRIM(t.PANEL_NO), 4, '0')`;
+
     try {
-      const [inv, quot] = await Promise.all([run(invSql, [jobNo]), run(quotSql, [jobNo])]);
-      res.json({ inv, quot });
+      const [inv, quot, mat] = await Promise.all([
+        run(invSql, [jobNo]), run(quotSql, [jobNo]), run(matSql, [jobNo]),
+      ]);
+      res.json({ inv, quot, mat });
     } catch (err) {
       console.error("job-panel-invquot error:", err);
       res.status(500).json({ error: err.message });
