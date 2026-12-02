@@ -1,4 +1,4 @@
-// routes/leaveSalLedgerApi.js — Leave Salary Ledger (view / print only)  29-Nov-2026
+// routes/leaveSalLedgerApi.js — Leave Salary Ledger (view / print only)  29-Nov-2026, 02-Dec-2026 (30/365 × days, basic ÷ 30)
 // Register in HayatDb.js:  app.use("/api", require("./routes/leaveSalLedgerApi")(connection));
 //
 //   GET /api/ls-ledger/emps                          employees + their 236-001… provision account
@@ -7,9 +7,10 @@
 // Rules (Nov 2026):
 //   Start      hr_mst.LAST_LEAVE_SAL_DT (paid up to that day) with hr_mst.LEAVE_SAL_UNPAID as opening;
 //              blank → date of joining, nil opening (same rule as EosbProv)
-//   Provided   per month: LEAVE_DAYS_PA / 12 days × paid days in the month / days in the month
+//   Provided   per month: LEAVE_DAYS_PA / 365 × paid (calendar) days in the month  (02-Dec-2026, was LEAVE_DAYS_PA / 12
+//              pro-rated) — ties to the client's audit schedule: days since paid date / 365 × salary
 //              (approved unpaid leave — leave_type_mst.PAY_FLAG = 'N' — earns nothing), at the month's rate
-//   Rate       basic × 12 / 365 (same as Leave Salary Payment); basic of the month from approved salary
+//   Rate       basic ÷ 30 (02-Dec-2026, was basic × 12 / 365) — 30 leave days = one month's basic; basic of the month from approved salary
 //              revisions (sal_rev_hdr / sal_rev_dtl ITEM_TYPE 'B', from APPLY_FROM), else payroll_mst
 //   Revaluation  when basic changes: balance days × (new rate − old rate), so the balance is always
 //              balance days × current rate
@@ -46,7 +47,9 @@ const overlap = (a1, b1, a2, b2) => { const a = a1 > a2 ? a1 : a2; const b = b1 
 const monName = (iso) => ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][Number(iso.slice(5, 7)) - 1] + "-" + iso.slice(2, 4);
 const today = () => toIso(new Date());
 
-const rateOf = (basic) => r2(n(basic) * 12 / 365);
+// basic ÷ 30, kept to 4 decimals so e.g. 1600 → 53.3333 (not 53.33) and a full year comes to exactly one month's basic
+const RATE_DIV = 30;
+const rateOf = (basic) => r4(n(basic) / RATE_DIV);
 
 /**
  * The ledger engine — pure, so it can be checked without a database.
@@ -94,7 +97,7 @@ function buildLedger({ emp, revs, unpaid, pays, runs, to, lsAc, restate = true }
       const cal = dayCount(s, e);
       const off = unpaid.reduce((t, u) => t + overlap(s, e, u.from, u.to), 0);
       const offLeaves = unpaid.filter((u) => overlap(s, e, u.from, u.to) > 0).map((u) => u.LEAVE_NO);
-      const earned = r4((daysPa / 12) * (Math.max(cal - off, 0) / dayCount(m, me)));
+      const earned = r4((daysPa / 365) * Math.max(cal - off, 0));   // was (daysPa / 12) × paid days / days in month
       ev.push({ date: e, ord: 2, type: "A", m, s, e, cal, off, offLeaves, earned, full: s === m && e === me });
     }
   }
