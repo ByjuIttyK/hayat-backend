@@ -87,6 +87,36 @@ module.exports = function (connection) {
     }
   });
 
+  // Letter Templates list screen: usage count and who changed it last
+  router.get("/offer-letter-tmpl-list", async (req, res) => {
+    try {
+      const [rows] = await pool.query(
+        `SELECT t.TMPL_CODE, t.TMPL_NAME, t.CREATED_BY, t.CREATED_ON, t.LAST_EDITED_BY, t.LAST_EDITED_ON,
+                (SELECT COUNT(*) FROM offer_letter_hdr h WHERE h.TMPL_CODE = t.TMPL_CODE) AS USED
+           FROM offer_letter_tmpl t
+          ORDER BY t.TMPL_CODE`
+      );
+      res.json(rows);
+    } catch (err) {
+      console.error("offer-letter-tmpl-list:", err);
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  router.delete("/offer-letter-tmpl/:code", async (req, res) => {
+    const code = String(req.params.code || "").toUpperCase();
+    if (code === "STD")
+      return res.status(400).json({ error: "The standard template (STD) is used for new letters and cannot be deleted" });
+    try {
+      const [r] = await pool.query("DELETE FROM offer_letter_tmpl WHERE TMPL_CODE = ?", [code]);
+      if (!r.affectedRows) return res.status(404).json({ error: "Template not found" });
+      res.json({ success: true });
+    } catch (err) {
+      console.error("delete offer-letter-tmpl:", err);
+      res.status(500).json({ error: err.message });
+    }
+  });
+
   router.get("/offer-letter-tmpl/:code", async (req, res) => {
     try {
       const [rows] = await pool.query("SELECT * FROM offer_letter_tmpl WHERE TMPL_CODE = ?", [
@@ -102,19 +132,36 @@ module.exports = function (connection) {
 
   // Upsert a template (Save as Template)
   router.post("/save-offer-letter-tmpl", async (req, res) => {
-    const { TMPL_CODE, TMPL_NAME, BODY_HTML } = req.body || {};
+    const { TMPL_CODE, TMPL_NAME, BODY_HTML, mode } = req.body || {};
     if (!TMPL_CODE || !TMPL_NAME || !BODY_HTML)
       return res.status(400).json({ error: "Template code, name and text are required" });
     const user = userOf(req);
+    const code = String(TMPL_CODE).toUpperCase().trim().slice(0, 10);
+    if (!/^[A-Z0-9_-]+$/.test(code))
+      return res.status(400).json({ error: "Template code may only use letters, digits, - and _" });
     try {
+      // Letter Templates screen: ADD must not overwrite, EDIT must exist. Without mode (Save as template) = upsert.
+      if (String(mode || "").toUpperCase() === "ADD") {
+        const [[ex]] = await pool.query("SELECT TMPL_CODE FROM offer_letter_tmpl WHERE TMPL_CODE = ?", [code]);
+        if (ex) return res.status(400).json({ error: `Template code ${code} already exists` });
+      }
+      if (String(mode || "").toUpperCase() === "EDIT") {
+        const [r] = await pool.query(
+          `UPDATE offer_letter_tmpl SET TMPL_NAME = ?, BODY_HTML = ?, LAST_EDITED_BY = ?, LAST_EDITED_ON = NOW()
+            WHERE TMPL_CODE = ?`,
+          [String(TMPL_NAME).slice(0, 100), cleanHtml(BODY_HTML), user, code]
+        );
+        if (!r.affectedRows) return res.status(404).json({ error: "Template not found" });
+        return res.json({ success: true, TMPL_CODE: code });
+      }
       await pool.query(
         `INSERT INTO offer_letter_tmpl (TMPL_CODE, TMPL_NAME, BODY_HTML, CREATED_BY, CREATED_ON)
          VALUES (?, ?, ?, ?, NOW())
          ON DUPLICATE KEY UPDATE TMPL_NAME = VALUES(TMPL_NAME), BODY_HTML = VALUES(BODY_HTML),
            LAST_EDITED_BY = ?, LAST_EDITED_ON = NOW()`,
-        [String(TMPL_CODE).toUpperCase().slice(0, 10), String(TMPL_NAME).slice(0, 100), cleanHtml(BODY_HTML), user, user]
+        [code, String(TMPL_NAME).slice(0, 100), cleanHtml(BODY_HTML), user, user]
       );
-      res.json({ success: true });
+      res.json({ success: true, TMPL_CODE: code });
     } catch (err) {
       console.error("save-offer-letter-tmpl:", err);
       res.status(500).json({ error: err.message });
