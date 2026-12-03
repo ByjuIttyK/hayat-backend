@@ -6618,7 +6618,7 @@ app.get("/api/jobanalysis", function (req, res) {
     a.JOB_NO,
     DATE_FORMAT(b.START_DATE, '%d/%m/%y') AS START_DATE,
     a.PROJ_NAME,
-    b.CONTRACT_AMT AS CONTRACT_AMOUNT,
+    b.CONTRACT_AMT + ROUND(b.CONTRACT_AMT * IFNULL(b.VAT_PERC, 0) / 100, 2) AS CONTRACT_AMOUNT,
     c.CUST_NAME,
     a.SALES,
     a.MATERIAL,
