@@ -11,14 +11,22 @@
 //      leave and take the annual balance negative); an open advance can be adjusted (ADV_ADJ)
 //   E  encashment — days sold from the annual balance, up to the available balance; reduces the balance
 //   A  advance against future leave — amount (or days × rate); balance not touched
-//   Rate = current basic salary (payroll_mst.BASIC_SAL) × 12 / 365, kept on the voucher as paid.
+//   Rate = basic ÷ 30 at the latest basic, the same as the Leave Salary Ledger (03-Dec-2026, was basic × 12 / 365),
+//   kept on the voucher as paid.
+//   03-Dec-2026 — aligned with the Leave Salary Ledger (routes/leaveSalLedgerApi.js → ledgerAsOn):
+//     ctx carries the ledger balance as on the voucher date (amount and days);
+//     L  no longer tied to a leave application: AMOUNT is entered (default = the ledger balance), up to that balance;
+//        DAYS = the balance days when the whole balance is paid, else AMOUNT ÷ rate. Pay more than the balance as an Advance (A).
+//        LEAVE_NO is optional (kept on old vouchers as a reference).
+//     E  days up to the available leave days, amount up to the ledger balance.
+//     L, E  Dr is always the employee's own provision account (acc_mst.REF_NO = emp code, 236-001…).
 //   21-Nov-2026: leave salary basis (routes/leaveSalBasis.js) — each payable leave carries both
 //     days / dueDays    applied basis (leave days, actual once resumed)
 //     availDays / dueAvail  available basis (earned since the last resumption / date of joining, up to the leave start)
 //   the screen defaults to available days; a voucher may pay up to the larger of the two, less days already paid.
 //
 // G/L posting (tran_acc, TRAN_TYPE = LS_TRAN_TYPE, voucher no = LS_NO):
-//   Dr DR_ACC_CODE   AMOUNT        (L, E: leave salary provision / expense;  A: employee advance a/c)
+//   Dr DR_ACC_CODE   AMOUNT        (L, E: the employee's leave salary provision a/c 236-001…;  A: employee advance a/c)
 //   Cr ADV_ACC_CODE  ADV_ADJ       (L with an advance adjusted)
 //   Cr CR_ACC_CODE   NET_PAY       (bank / cash)
 //
@@ -33,6 +41,7 @@
 const express = require("express");
 const { engine } = require("./leaveApi");
 const { availableDays } = require("./leaveSalBasis");
+const { ledgerAsOn } = require("./leaveSalLedgerApi");
 
 // ---- G/L posting: tran type and tran_acc column names — match these to the Salary JV insert (tran type 15)
 const LS_TRAN_TYPE = 16;
@@ -127,8 +136,10 @@ module.exports = function (connection) {
     if (!e.length) throw fail(404, `Employee ${code} not found`);
     const emp = e[0];
     const [leaves, pays] = await Promise.all([run(db, LEAVES_SQL, [code]), run(db, PAYS_SQL, [code, excl || ""])]);
-    const basic = r2(emp.BASIC_SAL);
-    const rate = r2(basic * 12 / 365);
+    // the Leave Salary Ledger as on the voucher date (this voucher left out) — basic, rate and balance come from it
+    const ledger = await ledgerAsOn((sql, p) => run(db, sql, p), code, dt, excl || "");
+    const basic = r2(ledger.basic);
+    const rate = ledger.rate;
     const bal = engine.leaveBalance(emp, leaves, dt, pays.filter((p) => p.LS_TYPE === "E"));
     const advPaid = r2(pays.filter((p) => p.LS_TYPE === "A").reduce((t, p) => t + Number(p.AMOUNT), 0));
     const advAdj = r2(pays.filter((p) => p.LS_TYPE === "L").reduce((t, p) => t + Number(p.ADV_ADJ), 0));
@@ -145,7 +156,7 @@ module.exports = function (connection) {
         availDays: av.days, availFrom: av.from, availTo: av.to, availSource: av.source, dueAvail: r2(av.days - paidDays),
       };
     }).reverse();                                                       // latest leave first
-    return { emp, basic, rate, bal, openAdvance: r2(advPaid - advAdj), payable, pays };
+    return { emp, basic, rate, bal, openAdvance: r2(advPaid - advAdj), payable, pays, ledger };
   };
 
   const lastAccounts = async () => {
@@ -200,6 +211,11 @@ module.exports = function (connection) {
       res.json({
         emp: { EMP_CODE: c.emp.EMP_CODE, EMP_NAME: c.emp.EMP_NAME, APPT_DT: c.emp.APPT_DT },
         basic: c.basic, rate: c.rate, bal: c.bal, openAdvance: c.openAdvance, payable: c.payable,
+        ledger: {
+          start: c.ledger.start, asOn: c.ledger.to, opening: c.ledger.opening, provided: c.ledger.provided,
+          paid: c.ledger.paid, balance: c.ledger.balance, balDays: c.ledger.balDays, daysPa: c.ledger.daysPa,
+          lsAc: c.ledger.lsAc || null, lsAcHead: c.ledger.lsAcHead || null, warnings: c.ledger.warnings,
+        },
         last: await lastAccounts(),
       });
     } catch (e) { send(res, e); }
@@ -233,18 +249,20 @@ module.exports = function (connection) {
     v.DAILY_RATE = cur ? r2(cur.DAILY_RATE) : c.rate;
     if (!(v.DAILY_RATE > 0) && v.LS_TYPE !== "A") throw fail(400, `${c.emp.EMP_NAME} has no basic salary on the payroll master`);
 
+    const bal = c.ledger.balance;
     if (v.LS_TYPE === "L") {
-      if (!v.LEAVE_NO) throw fail(400, "Select the leave this salary is for");
-      const lv = c.payable.find((l) => l.LEAVE_NO === v.LEAVE_NO);
-      if (!lv) throw fail(400, `${v.LEAVE_NO} is not an approved / resumed annual leave of ${c.emp.EMP_NAME}`);
-      if (!(v.DAYS > 0)) throw fail(400, "Enter the days paid");
-      // either basis: up to the larger of leave days and available days, less what is already paid for this leave
-      const maxDue = r2(Math.max(lv.dueDays, lv.dueAvail));
-      if (v.DAYS > maxDue + 0.001) {
-        throw fail(400, `Only ${Math.max(maxDue, 0)} day${maxDue === 1 ? "" : "s"} of ${v.LEAVE_NO} are unpaid `
-          + `(${lv.days} leave days, ${lv.availDays} available days, ${lv.paidDays} already paid)`);
+      // paid against the Leave Salary Ledger balance on the voucher date (03-Dec-2026)
+      if (v.LEAVE_NO) {
+        const lv = await qc(db, "SELECT LEAVE_NO FROM leave_appl WHERE LEAVE_NO = ? AND EMP_CODE = ?", [v.LEAVE_NO, v.EMP_CODE]);
+        if (!lv.length) v.LEAVE_NO = null;                       // reference only
       }
-      v.AMOUNT = r2(v.DAYS * v.DAILY_RATE);
+      if (!(v.AMOUNT > 0)) throw fail(400, "Enter the leave salary amount");
+      if (!(bal > 0)) throw fail(400, `No leave salary is due to ${c.emp.EMP_NAME} on ${dmy(v.LS_DT)} — ledger balance ${bal.toFixed(2)}`);
+      if (v.AMOUNT > bal + 0.005) {
+        throw fail(400, `Amount is more than the leave salary ledger balance on ${dmy(v.LS_DT)} (${bal.toFixed(2)}) — pay the excess as an Advance against Leave`);
+      }
+      // whole balance → its days exactly; part → days at the rate
+      v.DAYS = Math.abs(v.AMOUNT - bal) < 0.005 ? r2(c.ledger.balDays) : r2(v.AMOUNT / v.DAILY_RATE);
       if (v.ADV_ADJ < 0) throw fail(400, "Advance adjusted cannot be negative");
       if (v.ADV_ADJ > c.openAdvance + 0.001) throw fail(400, `Advance adjusted is more than the open advance (${c.openAdvance.toFixed(2)})`);
       if (v.ADV_ADJ > v.AMOUNT + 0.001) throw fail(400, "Advance adjusted is more than the leave salary");
@@ -256,6 +274,9 @@ module.exports = function (connection) {
         throw fail(400, `Only ${Math.max(c.bal.available, 0)} days are available on ${dmy(v.LS_DT)} — encashment cannot exceed the balance`);
       }
       v.AMOUNT = r2(v.DAYS * v.DAILY_RATE);
+      if (v.AMOUNT > bal + 0.005) {
+        throw fail(400, `Encashment ${v.AMOUNT.toFixed(2)} is more than the leave salary ledger balance on ${dmy(v.LS_DT)} (${bal.toFixed(2)})`);
+      }
     } else {
       v.LEAVE_NO = null; v.ADV_ADJ = 0; v.ADV_ACC_CODE = null;
       if (v.DAYS < 0) throw fail(400, "Days cannot be negative");
@@ -273,7 +294,14 @@ module.exports = function (connection) {
     }
     v.NET_PAY = r2(v.AMOUNT - v.ADV_ADJ);
 
-    if (!v.DR_ACC_CODE) throw fail(400, v.LS_TYPE === "A" ? "Select the employee advance account (debit)" : "Select the leave salary account (debit)");
+    // leave salary / encashment: always Dr the employee's own provision account — the expense was charged monthly
+    if (v.LS_TYPE !== "A") {
+      if (!c.ledger.lsAc) {
+        throw fail(400, `No leave salary provision account (236-001…) is linked to ${c.emp.EMP_NAME} — link it in Employee Master › Leave & Benefits`);
+      }
+      v.DR_ACC_CODE = c.ledger.lsAc;
+    }
+    if (!v.DR_ACC_CODE) throw fail(400, "Select the employee advance account (debit)");
     if (!v.CR_ACC_CODE) throw fail(400, "Select the bank / cash account (credit)");
     const codes = [v.DR_ACC_CODE, v.CR_ACC_CODE, v.ADV_ADJ > 0 ? v.ADV_ACC_CODE : null].filter(Boolean);
     const found = await qc(db, "SELECT AC_CODE FROM ac_list WHERE AC_CODE IN (?)", [codes]);
