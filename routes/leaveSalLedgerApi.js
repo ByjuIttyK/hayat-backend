@@ -137,29 +137,23 @@ function buildLedger({ emp, revs, unpaid, pays, runs, to, lsAc, restate = true }
     if (inWin && !carried) carried = { days: balDays, amt: balAmt };
 
     if (x.type === "R" && inWin) {
-      // memo line on the date the basic actually changed (no amount — the provisions carry it)
+      // one row per revision (03-Dec-2026): the basic change, and — on the first revision in the window — the
+      // revaluation of the balance brought forward on the same row (provisions in the window are already at the latest rate)
       const ob = n(x.rev.OLD_AMT), nb = n(x.rev.NEW_AMT);
       const since = lastPayIdx >= 0 ? `after the payment of ${dmy(ev[lastPayIdx].date)}` : `from ${dmy(accrFrom)}`;
+      let adj = 0;
+      if (!carriedDone) {
+        carriedDone = true;
+        basic = finalBasic; rate = finalRate;
+        adj = r2(r2(carried.days * finalRate) - carried.amt);
+        balAmt = r2(balAmt + adj);
+      }
       rows.push({
-        date: x.date, kind: "B", rev: x.rev.REV_NO,
+        date: x.date, kind: adj ? "R" : "B", rev: x.rev.REV_NO,
         particulars: `Basic revised ${ob.toFixed(2)} → ${nb.toFixed(2)} w.e.f. ${dmy(x.date)} (rate ${rateOf(ob).toFixed(2)} → ${rateOf(nb).toFixed(2)})`
-          + ` — provisions ${since} shown at ${finalRate.toFixed(2)}`,
-        ref: x.rev.REV_NO, basic: nb, rate: rateOf(nb), days: null, provided: null, paid: null, advance: null, balDays, balance: balAmt,
-      });
-      // provisions in the window are already at the latest rate — only the balance brought in is revalued
-      if (carriedDone) return;
-      carriedDone = true;
-      const oldBasic = basic;
-      basic = finalBasic; rate = finalRate;
-      const target = r2(carried.days * finalRate);
-      const adj = r2(target - carried.amt);
-      if (!adj) return;
-      balAmt = r2(balAmt + adj);
-      const refs = revs.filter((r) => r.APPLY_FROM >= x.date && r.APPLY_FROM <= end).map((r) => r.REV_NO);
-      rows.push({
-        date: x.date, kind: "R", rev: x.rev.REV_NO,
-        particulars: `Revaluation — basic ${n(oldBasic).toFixed(2)} → ${finalBasic.toFixed(2)} on ${r2(carried.days)} days brought forward`,
-        ref: refs.join(", "), basic, rate, days: null, provided: adj, paid: null, advance: null, balDays, balance: balAmt,
+          + (adj ? ` — ${r2(carried.days)} days b/f revalued` : "")
+          + ` — provisions ${since} at ${finalRate.toFixed(2)}`,
+        ref: x.rev.REV_NO, basic: nb, rate: rateOf(nb), days: null, provided: adj || null, paid: null, advance: null, balDays, balance: balAmt,
       });
       return;
     }
@@ -433,21 +427,25 @@ module.exports = function (connection) {
              FROM tran_acc WHERE ACC_CODE = ? AND DATTE <= ?`,
           [lsAc, to]
         );
-        const asOn = L.lastRun ? L.lastRun.AS_ON_DT : null;
-        // the runs posted at the rate of their time, so the G/L follows the ledger WITHOUT restating:
-        // expected G/L = that ledger's balance less what it provided after the last posted run.
-        // unposted = restated balance − expected (later provisions + the top-up to the latest basic)
-        const P = buildLedger({ emp, revs, unpaid, pays, runs, to, lsAc, restate: false });
-        const pBal = P.rows.length ? n(P.rows[P.rows.length - 1].balance) : 0;
-        const pUnposted = r2(P.rows.filter((r) => (r.kind === "A" || r.kind === "R") && (!asOn || r.date > asOn))
-          .reduce((t, r) => t + n(r.provided), 0));
-        const expected = r2(pBal - pUnposted);
-        const unposted = r2(totals.balance - expected);
+        // 03-Dec-2026: compared straight with the G/L — provisions reach the account by EosbProv runs and by
+        // other JVs (e.g. the old system's), so posted runs alone can't say what is posted.
+        //   provided in the ledger since its start  vs  credited to the account in the G/L since then
+        const [[g]] = await db.query(
+          `SELECT COALESCE(SUM(CASE WHEN DB_CR = 'C' THEN AMOUNT ELSE 0 END), 0) AS CR,
+                  COALESCE(SUM(CASE WHEN DB_CR = 'D' THEN AMOUNT ELSE 0 END), 0) AS DR
+             FROM tran_acc WHERE ACC_CODE = ? AND DATTE > ? AND DATTE <= ?`,
+          [lsAc, L.start, to]
+        );
+        const ledProvided = r2(L.rows.filter((r) => r.kind === "A" || r.kind === "R").reduce((t, r) => t + n(r.provided), 0));
+        const ledPaid = r2(L.rows.filter((r) => r.kind === "P").reduce((t, r) => t + n(r.paid), 0));
         const otherAcPaid = r2(L.rows.filter((r) => r.kind === "P" && r.otherAc).reduce((t, r) => t + n(r.paid), 0));
+        const ledBal = r2(L.rows[L.rows.length - 1].balance);
         gl = {
-          acc: lsAc, head: ac.ACC_HEAD || "", balance: r2(b.BAL), asOf: to,
-          lastRun: L.lastRun ? { provNo: L.lastRun.PROV_NO, asOn, vchr: `${L.lastRun.TRAN_TYPE || ""}/${L.lastRun.VCHR_NO || ""}` } : null,
-          unposted, expected, diff: r2(r2(b.BAL) - expected), otherAcPaid,
+          acc: lsAc, head: ac.ACC_HEAD || "", balance: r2(b.BAL), ledger: ledBal, asOf: to, since: L.start,
+          ledProvided, glProvided: r2(g.CR), unposted: r2(ledProvided - r2(g.CR)),
+          ledPaid, glPaid: r2(g.DR),
+          diff: r2(ledBal - r2(b.BAL)), otherAcPaid,
+          lastRun: L.lastRun ? { provNo: L.lastRun.PROV_NO, asOn: L.lastRun.AS_ON_DT, vchr: `${L.lastRun.TRAN_TYPE || ""}/${L.lastRun.VCHR_NO || ""}` } : null,
         };
       }
 
