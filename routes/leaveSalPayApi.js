@@ -32,6 +32,8 @@
 //
 //   GET    /leave-sal-pay?from=yyyy-mm-dd&to=yyyy-mm-dd&emp=W003&type=L,E,A
 //   GET    /leave-sal-pay/accounts?q=bank          account LOV (ac_list)
+//   GET    /leave-sal-pay/banks                    Cr bank / cash LOV from bank_mst (PDC accounts left out), 03-Dec-2026
+//   GET    /leave-sal-pay/next-no?dt=yyyy-mm-dd    provisional voucher no (the real one is taken on save)
 //   GET    /leave-sal-pay/ctx/:code?dt=yyyy-mm-dd&excl=LS2026-0001
 //          rate, annual balance on the date, open advance, payable leaves, last accounts used
 //   GET    /leave-sal-pay/:no
@@ -44,7 +46,8 @@ const { availableDays } = require("./leaveSalBasis");
 const { ledgerAsOn } = require("./leaveSalLedgerApi");
 
 // ---- G/L posting: tran type and tran_acc column names — match these to the Salary JV insert (tran type 15)
-const LS_TRAN_TYPE = 16;
+const LS_TRAN_TYPE = "16";            // tran_acc.TRAN_TYPE for leave salary payments
+const DEFAULT_CR = "111-011-0-001";   // R.A.K Bank (AED) — default Cr for a new voucher
 const POST_GL = true;
 const GL = {
   table: "tran_acc", tranType: "TRAN_TYPE", vchrNo: "VCHR_NO", date: "DATTE", acc: "ACC_CODE",
@@ -177,6 +180,46 @@ module.exports = function (connection) {
     } catch (_) { return {}; }
   };
 
+  // ---- bank_mst: column names read once (code = the bank's G/L code, as in RcpChqSingle)
+  let bankMeta = null;
+  const bankInfo = async () => {
+    if (bankMeta) return bankMeta;
+    const cols = (await q("SHOW COLUMNS FROM bank_mst")).map((c) => c.Field);
+    const pick = (...names) => cols.find((c) => names.includes(c.toUpperCase())) || null;
+    const m = {
+      code: pick("ACC_CODE", "AC_CODE", "BANK_AC", "GL_CODE", "BANK_CODE"),
+      name: pick("BANK_NAME", "ACC_HEAD", "AC_HEAD", "BANK_HEAD", "NAME"),
+      pdc: pick("PDC_IND"), cash: pick("CASH"),
+    };
+    if (!m.code) throw fail(500, `bank_mst: no account code column found (columns: ${cols.join(", ")})`);
+    bankMeta = m;
+    return m;
+  };
+  const bankList = async (db = null) => {
+    const m = await bankInfo();
+    const rows = await run(db,
+      `SELECT TRIM(b.\`${m.code}\`) AS code,
+              COALESCE(a.AC_HEAD, ${m.name ? `b.\`${m.name}\`` : "NULL"}) AS head,
+              ${m.cash ? `b.\`${m.cash}\`` : "NULL"} AS cash
+         FROM bank_mst b
+         LEFT JOIN ac_list a ON a.AC_CODE = b.\`${m.code}\`
+        ${m.pdc ? `WHERE COALESCE(b.\`${m.pdc}\`, 'N') <> 'Y'` : ""}
+        ORDER BY 2`);
+    return rows.filter((r) => r.code);
+  };
+  const defaultBank = (list) =>
+    list.find((b) => b.code === DEFAULT_CR)
+    || list.find((b) => /R\.?\s*A\.?\s*K/i.test(b.head || "") && /AED/i.test(b.head || ""))
+    || list.find((b) => /R\.?\s*A\.?\s*K/i.test(b.head || ""))
+    || null;
+
+  // next voucher no for a year — MAX + 1 from the header table (the save-fabinv pattern)
+  const nextNo = async (db, dt) => {
+    const pre = `LS${dt.slice(0, 4)}-`;
+    const m = await run(db, "SELECT MAX(CAST(SUBSTRING(LS_NO, 8) AS UNSIGNED)) n FROM leave_sal_pay WHERE LS_NO LIKE ?", [pre + "%"]);
+    return pre + String((Number(m[0].n) || 0) + 1).padStart(4, "0");
+  };
+
   // ---------------------------------------------------------------- list
   router.get("/leave-sal-pay", async (req, res) => {
     try {
@@ -199,6 +242,23 @@ module.exports = function (connection) {
       const rows = await q(`SELECT AC_CODE AS code, AC_HEAD AS head FROM ac_list
                              WHERE AC_CODE LIKE ? OR AC_HEAD LIKE ? ORDER BY AC_HEAD LIMIT 60`, [s, s]);
       res.json({ rows });
+    } catch (e) { send(res, e); }
+  });
+
+  // ---------------------------------------------------------------- Cr bank / cash LOV
+  router.get("/leave-sal-pay/banks", async (req, res) => {
+    try {
+      const rows = await bankList();
+      const d = defaultBank(rows);
+      res.json({ rows, default: d ? { code: d.code, head: d.head } : null });
+    } catch (e) { send(res, e); }
+  });
+
+  // ---------------------------------------------------------------- provisional voucher no
+  router.get("/leave-sal-pay/next-no", async (req, res) => {
+    try {
+      const dt = isYmd(req.query.dt) ? req.query.dt : todayYmd();
+      res.json({ no: await nextNo(null, dt) });
     } catch (e) { send(res, e); }
   });
 
@@ -303,6 +363,8 @@ module.exports = function (connection) {
     }
     if (!v.DR_ACC_CODE) throw fail(400, "Select the employee advance account (debit)");
     if (!v.CR_ACC_CODE) throw fail(400, "Select the bank / cash account (credit)");
+    const bl = await bankList(db);
+    if (!bl.some((b) => b.code === v.CR_ACC_CODE)) throw fail(400, `${v.CR_ACC_CODE} is not a bank / cash account in the Bank Master`);
     const codes = [v.DR_ACC_CODE, v.CR_ACC_CODE, v.ADV_ADJ > 0 ? v.ADV_ACC_CODE : null].filter(Boolean);
     const found = await qc(db, "SELECT AC_CODE FROM ac_list WHERE AC_CODE IN (?)", [codes]);
     const miss = codes.filter((x) => !found.some((f) => f.AC_CODE === x));
@@ -345,9 +407,7 @@ module.exports = function (connection) {
         try {
           no = await tx(async (db) => {
             const c = await validate(db, v, null);
-            const pre = `LS${v.LS_DT.slice(0, 4)}-`;
-            const m = await qc(db, "SELECT MAX(CAST(SUBSTRING(LS_NO, 8) AS UNSIGNED)) n FROM leave_sal_pay WHERE LS_NO LIKE ?", [pre + "%"]);
-            const newNo = pre + String((Number(m[0].n) || 0) + 1).padStart(4, "0");
+            const newNo = await nextNo(db, v.LS_DT);
             await qc(db,
               `INSERT INTO leave_sal_pay (LS_NO, ${COLS.join(", ")}, TRAN_TYPE, CREATED_BY) VALUES (?, ${COLS.map(() => "?").join(", ")}, ?, ?)`,
               [newNo, ...COLS.map((k) => v[k]), POST_GL ? LS_TRAN_TYPE : null, user]);
