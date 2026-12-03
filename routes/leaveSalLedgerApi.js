@@ -5,7 +5,10 @@
 //   GET /api/ls-ledger/:emp?from=yyyy-mm-dd&to=…     the ledger
 //
 // Rules (Nov 2026):
-//   Start      hr_mst.LAST_LEAVE_SAL_DT (paid up to that day) with hr_mst.LEAVE_SAL_UNPAID as opening;
+//   Start (03-Dec-2026) from the employee's own provision account in the G/L (236-001…, acc_mst.REF_NO = emp code):
+//              the last payment (Dr) in tran_acc on or before the To date — not a Leave Salary Payment voucher
+//              (TRAN_TYPE 16, those are payments in this ledger) — with the account's balance on that date as opening.
+//              No Dr in the G/L → hr_mst.LAST_LEAVE_SAL_DT with hr_mst.LEAVE_SAL_UNPAID as opening;
 //              blank → date of joining, nil opening (same rule as EosbProv)
 //   Provided   per month: LEAVE_DAYS_PA / 365 × paid (calendar) days in the month  (02-Dec-2026, was LEAVE_DAYS_PA / 12
 //              pro-rated) — ties to the client's audit schedule: days since paid date / 365 × salary
@@ -27,6 +30,7 @@
 const express = require("express");
 
 const LS_PROV_PREFIX = "236-001";
+const LS_PAY_TRAN_TYPE = "16";   // Leave Salary Payment vouchers (routes/leaveSalPayApi.js) — shown as payments, not as the opening
 
 const isIso = (s) => typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s);
 const n = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
@@ -121,8 +125,10 @@ function buildLedger({ emp, revs, unpaid, pays, runs, to, lsAc, restate = true }
 
   const rows = [{
     date: start, kind: "O",
-    particulars: lsPaid ? `Opening — leave salary unpaid on last paid date ${dmy(lsPaid)}` : `Opening — joined ${dmy(start)}`,
-    ref: lsPaid ? "Employee Master" : "", basic, rate, days: balDays, provided: opening || null, paid: null, advance: null,
+    particulars: !lsPaid ? `Opening — joined ${dmy(start)}`
+      : emp.OPEN_SRC === "GL" ? `Opening — provision a/c balance after the last payment on ${dmy(lsPaid)}`
+      : `Opening — leave salary unpaid on last paid date ${dmy(lsPaid)}`,
+    ref: lsPaid ? emp.OPEN_REF || "Employee Master" : "", basic, rate, days: balDays, provided: opening || null, paid: null, advance: null,
     balDays, balance: balAmt,
   }];
 
@@ -262,7 +268,7 @@ function cutFrom(rows, from) {
  * so the payment voucher settles exactly the balance the ledger shows.
  * query(sql, params) must resolve to the rows array.  excl = a leave_sal_pay voucher to leave out (being edited).
  */
-async function loadLedgerInput(query, code, excl = "") {
+async function loadLedgerInput(query, code, excl = "", to = null) {
   const [emp] = await query(
     `SELECT e.EMP_CODE, e.EMP_NAME, e.EMP_CATG, c.catg_name AS CATG_NAME, e.EMP_STATUS,
             ${D("e.APPT_DT")}, ${D("e.EXIT_DT")},
@@ -282,6 +288,30 @@ async function loadLedgerInput(query, code, excl = "") {
     [code, LS_PROV_PREFIX]
   );
   const lsAc = ac ? String(ac.ACC_CODE).trim() : "";
+
+  // opening from the G/L: the last payment (Dr) in the provision account up to the To date, and the balance on that day
+  emp.OPEN_SRC = isIso(emp.LAST_LEAVE_SAL_DT) ? "EM" : "";
+  if (lsAc) {
+    const upTo = isIso(to) ? to : today();
+    const [lp] = await query(
+      `SELECT ${D("DATTE", "DT")}, TRAN_TYPE, VCHR_NO
+         FROM tran_acc
+        WHERE ACC_CODE = ? AND DB_CR = 'D' AND TRAN_TYPE <> ? AND DATTE <= ?
+        ORDER BY DATTE DESC, srno_row_id DESC LIMIT 1`,
+      [lsAc, LS_PAY_TRAN_TYPE, upTo]
+    );
+    if (lp && isIso(lp.DT) && (!emp.APPT_DT || lp.DT >= emp.APPT_DT)) {
+      const [b] = await query(
+        `SELECT COALESCE(SUM(CASE WHEN DB_CR = 'C' THEN AMOUNT ELSE -AMOUNT END), 0) AS BAL
+           FROM tran_acc WHERE ACC_CODE = ? AND DATTE <= ?`,
+        [lsAc, lp.DT]
+      );
+      emp.LAST_LEAVE_SAL_DT = lp.DT;
+      emp.LEAVE_SAL_UNPAID = r2(b.BAL);
+      emp.OPEN_SRC = "GL";
+      emp.OPEN_REF = `${String(lp.TRAN_TYPE ?? "").trim()}/${String(lp.VCHR_NO ?? "").trim()}`;
+    }
+  }
 
   const revs = await query(
     `SELECT h.REV_NO, ${D("h.APPLY_FROM")}, d.OLD_AMT, d.NEW_AMT
@@ -332,14 +362,14 @@ async function loadLedgerInput(query, code, excl = "") {
 
 /** the ledger balance of one employee as on a date (used by the Leave Salary Payment voucher) */
 async function ledgerAsOn(query, code, to, excl = "") {
-  const I = await loadLedgerInput(query, code, excl);
+  const I = await loadLedgerInput(query, code, excl, to);
   const L = buildLedger({ ...I, to });
   const last = L.rows[L.rows.length - 1];
   const body = L.rows.filter((r) => r.kind !== "O");
   const sum = (k, kinds) => r2(body.filter((r) => kinds.includes(r.kind)).reduce((t, r) => t + n(r[k]), 0));
   return {
     emp: I.emp, lsAc: I.lsAc, lsAcHead: I.ac ? I.ac.ACC_HEAD || "" : "",
-    start: L.start, to, basic: L.basic, rate: L.rate, daysPa: L.daysPa,
+    start: L.start, openSrc: I.emp.OPEN_SRC, openRef: I.emp.OPEN_REF || "", to, basic: L.basic, rate: L.rate, daysPa: L.daysPa,
     opening: r2(L.opening), provided: sum("provided", ["A", "R"]), paid: sum("paid", ["P"]),
     balance: r2(last.balance), balDays: r4(last.balDays),
     warnings: [...I.warn, ...L.warnings],
@@ -376,7 +406,7 @@ module.exports = function (connection) {
     const to = isIso(req.query.to) ? req.query.to : today();
     const from = isIso(req.query.from) ? req.query.from : null;
     try {
-      const { emp, ac, lsAc, revs, unpaid, pays, runs, warn } = await loadLedgerInput(query, code);
+      const { emp, ac, lsAc, revs, unpaid, pays, runs, warn } = await loadLedgerInput(query, code, "", to);
 
       const L = buildLedger({ emp, revs, unpaid, pays, runs, to, lsAc });
       const rows = cutFrom(L.rows, from);
@@ -425,6 +455,7 @@ module.exports = function (connection) {
         success: true,
         emp: { ...emp, LS_AC: lsAc, LS_AC_HEAD: ac ? ac.ACC_HEAD : "" },
         start: L.start, accrFrom: L.accrFrom, end: L.end, from: rows[0].date, to,
+        openSrc: emp.OPEN_SRC || "", openRef: emp.OPEN_REF || "",
         daysPa: L.daysPa, basicNow: L.basic, rateNow: L.rate, revisions: L.revisions,
         rows, totals, gl, warnings: [...warn, ...L.warnings],
       });
