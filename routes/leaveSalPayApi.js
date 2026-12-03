@@ -34,7 +34,7 @@
 //   GET    /leave-sal-pay/accounts?q=bank          account LOV (ac_list)
 //   GET    /leave-sal-pay/banks                    Cr bank / cash LOV from bank_mst (PDC accounts left out), 03-Dec-2026
 //   GET    /leave-sal-pay/next-no?dt=yyyy-mm-dd    provisional voucher no (the real one is taken on save)
-//   GET    /leave-sal-pay/ctx/:code?dt=yyyy-mm-dd&excl=LS2026-0001
+//   GET    /leave-sal-pay/ctx/:code?dt=yyyy-mm-dd&excl=LS26-0001
 //          rate, annual balance on the date, open advance, payable leaves, last accounts used
 //   GET    /leave-sal-pay/:no
 //   POST   /leave-sal-pay
@@ -214,9 +214,10 @@ module.exports = function (connection) {
     || null;
 
   // next voucher no for a year — MAX + 1 from the header table (the save-fabinv pattern)
+  // LS25-0001: 9 characters, as tran_acc.VCHR_NO is varchar(10) (03-Dec-2026, was LS2025-0001)
   const nextNo = async (db, dt) => {
-    const pre = `LS${dt.slice(0, 4)}-`;
-    const m = await run(db, "SELECT MAX(CAST(SUBSTRING(LS_NO, 8) AS UNSIGNED)) n FROM leave_sal_pay WHERE LS_NO LIKE ?", [pre + "%"]);
+    const pre = `LS${dt.slice(2, 4)}-`;
+    const m = await run(db, "SELECT MAX(CAST(SUBSTRING(LS_NO, 6) AS UNSIGNED)) n FROM leave_sal_pay WHERE LS_NO LIKE ?", [pre + "%"]);
     return pre + String((Number(m[0].n) || 0) + 1).padStart(4, "0");
   };
 
