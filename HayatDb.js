@@ -6621,6 +6621,7 @@ app.get("/api/jobanalysis", function (req, res) {
     b.CONTRACT_AMT + ROUND(b.CONTRACT_AMT * IFNULL(b.VAT_PERC, 0) / 100, 2) AS CONTRACT_AMOUNT,
     c.CUST_NAME,
     a.SALES,
+     b.CONTRACT_AMT + ROUND(b.CONTRACT_AMT * IFNULL(b.VAT_PERC, 0) / 100, 2) - IFNULL(a.SALES, 0) AS BALTOINV,
     a.MATERIAL,
     a.LABOUR,
     a.OTHERS,
