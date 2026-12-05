@@ -4363,7 +4363,7 @@ app.get("/api/fabinvlist/:dys", function (req, res) {
   connection.query(
     "select a.INV_NO,DATE_FORMAT(a.INV_DATE, '%d/%m/%Y') INV_DATE, a.CUST_CODE,a.CR_DAYS," +
     " b.CUST_NAME, a.CASH_CUST_NAME,a.JOB_NO, a.DO_NO,  a.PAYMENT_TERMS, a.DISCOUNT, a.VAT_PERC, " +
-    "  a.DO_NO,a.LPO_DATE, INV_CANCELLED ,a.CURR_CODE," +
+    "  a.DO_NO,a.LPO_DATE, INV_CANCELLED ,a.CURR_CODE, ,a.CONTRACT_AMT_PERCENT," +
     " a.LPO_NO,a.NET_AMT AMOUNT, a.INV_UPLOAD_FILE," +
     " a.CONTRACT_AMT_PERCENT,a.INV_ACK,b.NATION_CODE ," +
     " a.CREATED_BY," +
