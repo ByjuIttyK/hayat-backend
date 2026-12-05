@@ -26,9 +26,17 @@
 //   the screen defaults to available days; a voucher may pay up to the larger of the two, less days already paid.
 //
 // G/L posting (tran_acc, TRAN_TYPE = LS_TRAN_TYPE, voucher no = LS_NO):
-//   Dr DR_ACC_CODE   AMOUNT        (L, E: the employee's leave salary provision a/c 236-001…;  A: employee advance a/c)
+//   L, E  (05-Dec-2026 — the provision JV is posted at year-end only, so a payment is split):
+//     Dr DR_ACC_CODE   PROV_AMT    the employee's provision a/c 236-001… — up to its BOOK balance (tran_acc) on
+//                                  the voucher date, this voucher left out: what was already provided
+//     Dr EXP_ACC_CODE  EXP_AMT     leave salary expense — emp_catg_mst.LS_EXP_AC of the employee's category:
+//                                  the part not yet provided (since the last year-end provision)
+//   A     Dr DR_ACC_CODE AMOUNT     employee advance a/c
 //   Cr ADV_ACC_CODE  ADV_ADJ       (L with an advance adjusted)
 //   Cr CR_ACC_CODE   NET_PAY       (bank / cash)
+//   The year-end provision JV then only needs: closing provision − book balance left in the provision a/c.
+//   Needs sql: ALTER TABLE leave_sal_pay ADD PROV_AMT decimal(12,2), ADD EXP_AMT decimal(12,2), ADD EXP_ACC_CODE varchar(20);
+//   Vouchers saved before this keep their single Dr line until edited (PROV_AMT null = all to provision).
 //
 //   GET    /leave-sal-pay?from=yyyy-mm-dd&to=yyyy-mm-dd&emp=W003&type=L,E,A
 //   GET    /leave-sal-pay/accounts?q=bank          account LOV (ac_list)
@@ -96,10 +104,13 @@ module.exports = function (connection) {
   const EMP_SQL = `
     SELECT e.EMP_CODE, e.EMP_NAME, e.EMP_STATUS, DATE_FORMAT(e.APPT_DT, '%Y-%m-%d') AS APPT_DT,
            COALESCE(h.LEAVE_DAYS_PA, 30) AS LEAVE_DAYS_PA, COALESCE(h.LEAVE_OPBAL, 0) AS LEAVE_OPBAL,
-           DATE_FORMAT(h.LEAVE_OPBAL_DT, '%Y-%m-%d') AS LEAVE_OPBAL_DT, COALESCE(p.BASIC_SAL, 0) AS BASIC_SAL
+           DATE_FORMAT(h.LEAVE_OPBAL_DT, '%Y-%m-%d') AS LEAVE_OPBAL_DT, COALESCE(p.BASIC_SAL, 0) AS BASIC_SAL,
+           e.EMP_CATG, TRIM(cm.LS_EXP_AC) AS LS_EXP_AC, xa.AC_HEAD AS LS_EXP_HEAD
       FROM emp_mst e
-      LEFT JOIN hr_mst h      ON h.EMP_CODE = e.EMP_CODE
-      LEFT JOIN payroll_mst p ON p.EMP_CODE = e.EMP_CODE
+      LEFT JOIN hr_mst h        ON h.EMP_CODE = e.EMP_CODE
+      LEFT JOIN payroll_mst p   ON p.EMP_CODE = e.EMP_CODE
+      LEFT JOIN emp_catg_mst cm ON cm.catg_code = e.EMP_CATG
+      LEFT JOIN ac_list xa      ON xa.AC_CODE = TRIM(cm.LS_EXP_AC)
      WHERE e.EMP_CODE = ?`;
   const LEAVES_SQL = `
     SELECT a.LEAVE_NO, a.EMP_CODE, a.LEAVE_TYPE, lt.LEAVE_NAME, lt.IS_ANNUAL, a.STATUS, a.DAYS, a.ACT_DAYS,
@@ -118,6 +129,7 @@ module.exports = function (connection) {
            v.DAYS, v.BASIC_SAL, v.DAILY_RATE, v.AMOUNT, v.ADV_ADJ, v.NET_PAY,
            v.DR_ACC_CODE, d.AC_HEAD AS DR_ACC_HEAD, v.CR_ACC_CODE, c.AC_HEAD AS CR_ACC_HEAD,
            v.ADV_ACC_CODE, ad.AC_HEAD AS ADV_ACC_HEAD, v.PAY_REF, v.NARRATION,
+           v.PROV_AMT, v.EXP_AMT, v.EXP_ACC_CODE, xe.AC_HEAD AS EXP_ACC_HEAD,
            v.CREATED_BY, DATE_FORMAT(v.CREATED_DT, '%Y-%m-%d %H:%i') AS CREATED_DT, v.MODIFIED_BY
       FROM leave_sal_pay v
       JOIN emp_mst e              ON e.EMP_CODE = v.EMP_CODE
@@ -125,12 +137,26 @@ module.exports = function (connection) {
       LEFT JOIN leave_type_mst lt ON lt.LEAVE_TYPE = a.LEAVE_TYPE
       LEFT JOIN ac_list d         ON d.AC_CODE = v.DR_ACC_CODE
       LEFT JOIN ac_list c         ON c.AC_CODE = v.CR_ACC_CODE
-      LEFT JOIN ac_list ad        ON ad.AC_CODE = v.ADV_ACC_CODE`;
+      LEFT JOIN ac_list ad        ON ad.AC_CODE = v.ADV_ACC_CODE
+      LEFT JOIN ac_list xe        ON xe.AC_CODE = v.EXP_ACC_CODE`;
 
   const rowOf = async (no, db = null) => {
     const r = await run(db, `${ROW_SQL} WHERE v.LS_NO = ?${db ? " FOR UPDATE" : ""}`, [no]);
     if (!r.length) throw fail(404, `Leave salary voucher ${no} not found`);
     return r[0];
+  };
+
+  // Book balance (Cr +) of the employee's provision a/c on the date — what the year-end provision JVs put in,
+  // less what was paid out. This voucher's own lines are left out, so an edit sees the balance before it.
+  const provBook = async (db, lsAc, dt, excl) => {
+    if (!lsAc) return 0;
+    const r = await run(db,
+      `SELECT COALESCE(SUM(CASE WHEN ${GL.dbCr} = 'C' THEN ${GL.amount} ELSE -${GL.amount} END), 0) AS bal
+         FROM ${GL.table}
+        WHERE ${GL.acc} = ? AND ${GL.date} <= ?
+          AND NOT (${GL.tranType} = ? AND ${GL.vchrNo} = ?)`,
+      [lsAc, dt, LS_TRAN_TYPE, excl || ""]);
+    return r2(r[0]?.bal);
   };
 
   // everything a voucher for this employee on this date depends on (voucher `excl` left out)
@@ -159,7 +185,12 @@ module.exports = function (connection) {
         availDays: av.days, availFrom: av.from, availTo: av.to, availSource: av.source, dueAvail: r2(av.days - paidDays),
       };
     }).reverse();                                                       // latest leave first
-    return { emp, basic, rate, bal, openAdvance: r2(advPaid - advAdj), payable, pays, ledger };
+    // provided-vs-not-provided split of a leave salary / encashment payment
+    const split = {
+      provBook: await provBook(db, ledger.lsAc, dt, excl),
+      expAc: emp.LS_EXP_AC || null, expAcHead: emp.LS_EXP_HEAD || null, catg: emp.EMP_CATG || null,
+    };
+    return { emp, basic, rate, bal, openAdvance: r2(advPaid - advAdj), payable, pays, ledger, split };
   };
 
   const lastAccounts = async () => {
@@ -277,6 +308,7 @@ module.exports = function (connection) {
           paid: c.ledger.paid, balance: c.ledger.balance, balDays: c.ledger.balDays, daysPa: c.ledger.daysPa,
           lsAc: c.ledger.lsAc || null, lsAcHead: c.ledger.lsAcHead || null, warnings: c.ledger.warnings,
         },
+        split: c.split,
         last: await lastAccounts(),
       });
     } catch (e) { send(res, e); }
@@ -355,18 +387,29 @@ module.exports = function (connection) {
     }
     v.NET_PAY = r2(v.AMOUNT - v.ADV_ADJ);
 
-    // leave salary / encashment: always Dr the employee's own provision account — the expense was charged monthly
+    // leave salary / encashment: Dr the employee's own provision account with what is already provided in the
+    // books, and the leave salary expense a/c of his category with the rest (provision JV is year-end only)
     if (v.LS_TYPE !== "A") {
       if (!c.ledger.lsAc) {
         throw fail(400, `No leave salary provision account (236-001…) is linked to ${c.emp.EMP_NAME} — link it in Employee Master › Leave & Benefits`);
       }
       v.DR_ACC_CODE = c.ledger.lsAc;
+      v.PROV_AMT = r2(Math.min(v.AMOUNT, Math.max(0, c.split.provBook)));
+      v.EXP_AMT = r2(v.AMOUNT - v.PROV_AMT);
+      v.EXP_ACC_CODE = v.EXP_AMT > 0 ? c.split.expAc : null;
+      if (v.EXP_AMT > 0 && !v.EXP_ACC_CODE) {
+        throw fail(400, `${v.EXP_AMT.toFixed(2)} of this payment is not provided in the books yet (provision a/c ${c.ledger.lsAc} `
+          + `balance ${c.split.provBook.toFixed(2)}) — set the Leave Salary Exp. A/c (LS_EXP_AC) for category `
+          + `${c.split.catg || "?"} in the Employee Category Master`);
+      }
+    } else {
+      v.PROV_AMT = 0; v.EXP_AMT = 0; v.EXP_ACC_CODE = null;
     }
     if (!v.DR_ACC_CODE) throw fail(400, "Select the employee advance account (debit)");
     if (!v.CR_ACC_CODE) throw fail(400, "Select the bank / cash account (credit)");
     const bl = await bankList(db);
     if (!bl.some((b) => b.code === v.CR_ACC_CODE)) throw fail(400, `${v.CR_ACC_CODE} is not a bank / cash account in the Bank Master`);
-    const codes = [v.DR_ACC_CODE, v.CR_ACC_CODE, v.ADV_ADJ > 0 ? v.ADV_ACC_CODE : null].filter(Boolean);
+    const codes = [v.DR_ACC_CODE, v.CR_ACC_CODE, v.ADV_ADJ > 0 ? v.ADV_ACC_CODE : null, v.EXP_ACC_CODE].filter(Boolean);
     const found = await qc(db, "SELECT AC_CODE FROM ac_list WHERE AC_CODE IN (?)", [codes]);
     const miss = codes.filter((x) => !found.some((f) => f.AC_CODE === x));
     if (miss.length) throw fail(400, `Account ${miss.join(", ")} is not in the chart of accounts`);
@@ -382,7 +425,12 @@ module.exports = function (connection) {
     if (!POST_GL) return;
     const n1 = `${empName} — ${TYPE_TXT[v.LS_TYPE]}${v.LEAVE_NO ? " " + v.LEAVE_NO : ""}${v.DAYS ? ` (${v.DAYS} days)` : ""}`.slice(0, 100);
     const n2 = (v.NARRATION || v.PAY_REF || no).slice(0, 100);
-    const lines = [[v.DR_ACC_CODE, v.AMOUNT, "D"]];
+    const lines = [];
+    if (v.LS_TYPE === "A") lines.push([v.DR_ACC_CODE, v.AMOUNT, "D"]);
+    else {
+      if (v.PROV_AMT > 0) lines.push([v.DR_ACC_CODE, v.PROV_AMT, "D"]);     // already provided
+      if (v.EXP_AMT > 0) lines.push([v.EXP_ACC_CODE, v.EXP_AMT, "D"]);      // not yet provided → expense
+    }
     if (v.ADV_ADJ > 0) lines.push([v.ADV_ACC_CODE, v.ADV_ADJ, "C"]);
     if (v.NET_PAY > 0) lines.push([v.CR_ACC_CODE, v.NET_PAY, "C"]);
     let sr = 0;
@@ -396,7 +444,7 @@ module.exports = function (connection) {
   };
 
   const COLS = ["LS_DT", "EMP_CODE", "LS_TYPE", "LEAVE_NO", "DAYS", "BASIC_SAL", "DAILY_RATE", "AMOUNT", "ADV_ADJ", "NET_PAY",
-    "DR_ACC_CODE", "CR_ACC_CODE", "ADV_ACC_CODE", "PAY_REF", "NARRATION"];
+    "DR_ACC_CODE", "CR_ACC_CODE", "ADV_ACC_CODE", "PAY_REF", "NARRATION", "PROV_AMT", "EXP_AMT", "EXP_ACC_CODE"];
 
   // ---------------------------------------------------------------- add
   router.post("/leave-sal-pay", async (req, res) => {
