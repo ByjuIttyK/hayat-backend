@@ -1,15 +1,15 @@
 // routes/leaveSalLedgerApi.js — Leave Salary Ledger (view / print only)  29-Nov-2026, 02-Dec-2026 (30/365 × days, basic ÷ 30), 03-Dec-2026 (shared with LeaveSalPay)
+// 05-Dec-2026: opening back to the Employee Master only — the G/L last-payment opening of 03-Dec-2026 removed
 // Register in HayatDb.js:  app.use("/api", require("./routes/leaveSalLedgerApi")(connection));
 //
 //   GET /api/ls-ledger/emps                          employees + their 236-001… provision account
 //   GET /api/ls-ledger/:emp?from=yyyy-mm-dd&to=…     the ledger
 //
 // Rules (Nov 2026):
-//   Start (03-Dec-2026) from the employee's own provision account in the G/L (236-001…, acc_mst.REF_NO = emp code):
-//              the last payment (Dr) in tran_acc on or before the To date — not a Leave Salary Payment voucher
-//              (TRAN_TYPE 16, those are payments in this ledger) — with the account's balance on that date as opening.
-//              No Dr in the G/L → hr_mst.LAST_LEAVE_SAL_DT with hr_mst.LEAVE_SAL_UNPAID as opening;
-//              blank → date of joining, nil opening (same rule as EosbProv)
+//   Start (05-Dec-2026, as before 03-Dec): the Employee Master, Leave & Benefits tab —
+//              hr_mst.LAST_LEAVE_SAL_DT with hr_mst.LEAVE_SAL_UNPAID as opening (Cr, owed to the employee);
+//              blank → date of joining, nil opening (same rule as EosbProv). tran_acc is not used for the opening;
+//              the G/L only appears in the G/L check.
 //   Provided   per month: LEAVE_DAYS_PA / 365 × paid (calendar) days in the month  (02-Dec-2026, was LEAVE_DAYS_PA / 12
 //              pro-rated) — ties to the client's audit schedule: days since paid date / 365 × salary
 //              (approved unpaid leave — leave_type_mst.PAY_FLAG = 'N' — earns nothing), at the month's rate
@@ -30,7 +30,6 @@
 const express = require("express");
 
 const LS_PROV_PREFIX = "236-001";
-const LS_PAY_TRAN_TYPE = "16";   // Leave Salary Payment vouchers (routes/leaveSalPayApi.js) — shown as payments, not as the opening
 
 const isIso = (s) => typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s);
 const n = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
@@ -126,9 +125,8 @@ function buildLedger({ emp, revs, unpaid, pays, runs, to, lsAc, restate = true }
   const rows = [{
     date: start, kind: "O",
     particulars: !lsPaid ? `Opening — joined ${dmy(start)}`
-      : emp.OPEN_SRC === "GL" ? `Opening — provision a/c balance after the last payment on ${dmy(lsPaid)}`
       : `Opening — leave salary unpaid on last paid date ${dmy(lsPaid)}`,
-    ref: lsPaid ? emp.OPEN_REF || "Employee Master" : "", basic, rate, days: balDays, provided: opening || null, paid: null, advance: null,
+    ref: lsPaid ? "Employee Master" : "", basic, rate, days: balDays, provided: opening || null, paid: null, advance: null,
     balDays, balance: balAmt,
   }];
 
@@ -283,29 +281,9 @@ async function loadLedgerInput(query, code, excl = "", to = null) {
   );
   const lsAc = ac ? String(ac.ACC_CODE).trim() : "";
 
-  // opening from the G/L: the last payment (Dr) in the provision account up to the To date, and the balance on that day
-  emp.OPEN_SRC = isIso(emp.LAST_LEAVE_SAL_DT) ? "EM" : "";
-  if (lsAc) {
-    const upTo = isIso(to) ? to : today();
-    const [lp] = await query(
-      `SELECT ${D("DATTE", "DT")}, TRAN_TYPE, VCHR_NO
-         FROM tran_acc
-        WHERE ACC_CODE = ? AND DB_CR = 'D' AND TRAN_TYPE <> ? AND DATTE <= ?
-        ORDER BY DATTE DESC, srno_row_id DESC LIMIT 1`,
-      [lsAc, LS_PAY_TRAN_TYPE, upTo]
-    );
-    if (lp && isIso(lp.DT) && (!emp.APPT_DT || lp.DT >= emp.APPT_DT)) {
-      const [b] = await query(
-        `SELECT COALESCE(SUM(CASE WHEN DB_CR = 'C' THEN AMOUNT ELSE -AMOUNT END), 0) AS BAL
-           FROM tran_acc WHERE ACC_CODE = ? AND DATTE <= ?`,
-        [lsAc, lp.DT]
-      );
-      emp.LAST_LEAVE_SAL_DT = lp.DT;
-      emp.LEAVE_SAL_UNPAID = r2(b.BAL);
-      emp.OPEN_SRC = "GL";
-      emp.OPEN_REF = `${String(lp.TRAN_TYPE ?? "").trim()}/${String(lp.VCHR_NO ?? "").trim()}`;
-    }
-  }
+  // opening from the Employee Master (05-Dec-2026): Last Leave Sal. Paid On + Leave Sal. Unpaid, else date of joining
+  emp.OPEN_SRC = isIso(emp.LAST_LEAVE_SAL_DT) ? "EM" : "DOJ";
+  emp.OPEN_REF = "";
 
   const revs = await query(
     `SELECT h.REV_NO, ${D("h.APPLY_FROM")}, d.OLD_AMT, d.NEW_AMT
