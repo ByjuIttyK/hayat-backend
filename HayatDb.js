@@ -8015,3 +8015,6 @@ const offerLetterApi = require("./routes/offerLetterApi");
 app.use("/api", offerLetterApi(connection));
 //
 app.use("/api", require("./routes/jobPanelInvQuot")(connection));
+//
+app.use("/api", authMiddleware, require("./routes/jobLedgerApi")(connection));
+//
