@@ -314,6 +314,26 @@ module.exports = function (connection) {
     } catch (e) { send(res, e); }
   });
 
+  // ---------------------------------------------------------------- print (06-Dec-2026)
+  // the voucher + the Leave Salary Ledger as on its date (this voucher left out): last paid date, increments,
+  // revaluation, provision for the period and the balance it settles
+  router.get("/leave-sal-pay/:no/print", async (req, res) => {
+    try {
+      const no = String(req.params.no).trim().toUpperCase();
+      const row = await rowOf(no);
+      let ledger = null;
+      if (row.LS_TYPE !== "A") {
+        const l = await ledgerAsOn((sql, p) => q(sql, p), row.EMP_CODE, row.LS_DT, no);
+        ledger = { ...l.detail, lsAc: l.lsAc, lsAcHead: l.lsAcHead, warnings: l.warnings };
+      } else {
+        const e = await q(`SELECT e.EMP_CATG AS catg, c.catg_name AS catgName, DATE_FORMAT(e.APPT_DT,'%Y-%m-%d') AS joined
+                             FROM emp_mst e LEFT JOIN emp_catg_mst c ON c.catg_code = e.EMP_CATG WHERE e.EMP_CODE = ?`, [row.EMP_CODE]);
+        ledger = { ...(e[0] || {}), advanceOnly: true };
+      }
+      res.json({ row, ledger });
+    } catch (e) { send(res, e); }
+  });
+
   router.get("/leave-sal-pay/:no", async (req, res) => {
     try { res.json({ row: await rowOf(String(req.params.no).trim().toUpperCase()) }); } catch (e) { send(res, e); }
   });

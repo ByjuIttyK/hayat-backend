@@ -345,6 +345,83 @@ async function ledgerAsOn(query, code, to, excl = "") {
     opening: r2(L.opening), provided: sum("provided", ["A", "R"]), paid: sum("paid", ["P"]),
     balance: r2(last.balance), balDays: r4(last.balDays),
     warnings: [...I.warn, ...L.warnings],
+    detail: ledgerDetail(I, L),
+  };
+}
+
+/**
+ * 06-Dec-2026: what the Leave Salary Payment voucher prints — the ledger since the last leave salary payment:
+ * last paid date + basic then, balance carried from it, provision for the period, each salary increment with its
+ * revaluation, and the balance due on the voucher date.  bf + provision + revaluation = balance.
+ */
+function ledgerDetail(I, L) {
+  const basicOn = (iso) => {
+    let b = null;
+    for (const r of I.revs) if (r.APPLY_FROM <= iso) b = n(r.NEW_AMT);
+    if (b != null) return b;
+    return I.revs.length ? n(I.revs[0].OLD_AMT) : n(I.emp.BASIC_SAL);
+  };
+  let li = -1;                                                    // last leave salary / encashment payment row
+  L.rows.forEach((r, i) => { if (r.kind === "P") li = i; });
+  const bf = li >= 0 ? L.rows[li] : L.rows[0];
+  const lastPaid = li >= 0
+    ? { date: bf.date, ref: bf.ref || "", amount: r2(bf.paid), days: r2(-n(bf.days)), src: "V" }
+    : L.lsPaid ? { date: L.lsPaid, ref: "Employee Master", amount: null, days: null, src: "EM" } : null;
+  const win = L.rows.slice(li >= 0 ? li + 1 : 1);
+  const prov = win.filter((r) => r.kind === "A");
+  // Provisions are restated at the latest basic. As on the ledger screen, show them at the rate of their time and put
+  // the top-up to the new basic under the increment: per revision, days earned before it × (new rate − old rate),
+  // plus (first revision) the revaluation of the balance brought forward. The last revision takes the rounding.
+  let firstRev = true;
+  const revisions = win.filter((r) => (r.kind === "R" || r.kind === "B") && r.ref).map((r) => {
+    const rv = I.revs.find((x) => x.REV_NO === r.ref) || {};
+    const ob = n(rv.OLD_AMT), nb = n(rv.NEW_AMT);
+    const before = prov.filter((p) => p.restated && r.date > monthStart(p.date));
+    const topUp = before.reduce((t, p) => t + n(p.days) * (rateOf(nb) - rateOf(ob)), 0);
+    // days revalued: earned before the increment, plus (first increment) the days brought forward
+    const days = r4(before.reduce((t, p) => t + n(p.days), 0) + (firstRev ? n(bf.balDays) : 0));
+    firstRev = false;
+    return { date: r.date, revNo: r.ref, oldBasic: ob, newBasic: nb, oldRate: rateOf(ob), newRate: rateOf(nb),
+      days, reval: r2(n(r.provided) + topUp) };
+  });
+  // provision in runs of the same rate (rate of its time): one line each on the voucher
+  const provFrom = lastPaid ? addDays(lastPaid.date, 1) : L.accrFrom;
+  const parts = [];
+  for (const r of prov) {
+    const rate = r.restated ? r.origRate : r.rate;
+    const amt = n(r.restated ? r.origProvided : r.provided);
+    const cur = parts[parts.length - 1];
+    if (cur && cur.rate === rate) { cur.to = r.date; cur.days = r4(cur.days + n(r.days)); cur.amount = r2(cur.amount + amt); }
+    else parts.push({ from: cur ? addDays(cur.to, 1) : provFrom, to: r.date, rate, basic: r.restated ? r.origBasic : r.basic, days: r4(n(r.days)), amount: r2(amt) });
+  }
+  const provAtTime = r2(prov.reduce((t, r) => t + n(r.restated ? r.origProvided : r.provided), 0));
+  const last = L.rows[L.rows.length - 1];
+  const revalTotal = r2(n(last.balance) - n(bf.balance) - provAtTime);
+  if (revisions.length) {
+    const others = revisions.slice(0, -1).reduce((t, r) => t + r.reval, 0);
+    revisions[revisions.length - 1].reval = r2(revalTotal - others);
+  }
+  return {
+    joined: I.emp.APPT_DT || null,
+    catg: I.emp.EMP_CATG || "", catgName: I.emp.CATG_NAME || "",
+    lastPaid,
+    basicAtLastPaid: basicOn(lastPaid ? lastPaid.date : L.start),
+    bf: { date: lastPaid ? lastPaid.date : L.start, amount: r2(bf.balance), days: r4(bf.balDays) },
+    prov: {
+      from: provFrom, to: L.end,
+      days: r4(prov.reduce((t, r) => t + n(r.days), 0)),
+      amount: revisions.length ? provAtTime : r2(prov.reduce((t, r) => t + n(r.provided), 0)),
+      unpaidDays: prov.reduce((t, r) => t + n(r.unpaidDays), 0),
+      parts: revisions.length ? parts
+        : [{ from: provFrom, to: L.end, rate: L.rate, basic: L.basic, days: r4(prov.reduce((t, r) => t + n(r.days), 0)),
+             amount: r2(prov.reduce((t, r) => t + n(r.provided), 0)) }],
+      restated: prov.some((r) => r.restated),
+    },
+    revisions,
+    reval: revisions.length ? revalTotal : 0,
+    advance: r2(win.filter((r) => r.kind === "V").reduce((t, r) => t + n(r.advance), 0)),
+    basicNow: L.basic, rateNow: L.rate, daysPa: L.daysPa,
+    balance: r2(last.balance), balDays: r4(last.balDays),
   };
 }
 

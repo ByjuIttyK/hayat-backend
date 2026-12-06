@@ -8018,3 +8018,4 @@ app.use("/api", require("./routes/jobPanelInvQuot")(connection));
 //
 app.use("/api", authMiddleware, require("./routes/jobLedgerApi")(connection));
 //
+app.use("/api", require("./routes/physStkApi")(connection));
