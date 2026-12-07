@@ -457,14 +457,28 @@ module.exports = function (connection) {
   };
 
   // ---------------------------------------------------------------- G/L
+  // tran_acc narration column widths, read once — narrations are cut to fit (07-Dec-2026)
+  let narrLen = null;
+  const narrWidths = async (db) => {
+    if (narrLen) return narrLen;
+    const r = await qc(db,
+      `SELECT COLUMN_NAME AS c, CHARACTER_MAXIMUM_LENGTH AS n FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME IN (?, ?)`,
+      [GL.table, GL.narr1, GL.narr2]);
+    const of = (col) => Number((r.find((x) => String(x.c).toUpperCase() === col.toUpperCase()) || {}).n) || 40;
+    narrLen = { n1: of(GL.narr1), n2: of(GL.narr2) };
+    return narrLen;
+  };
+
   const unpost = async (db, no) => {
     if (!POST_GL) return;
     await qc(db, `DELETE FROM ${GL.table} WHERE ${GL.tranType} = ? AND ${GL.vchrNo} = ?`, [LS_TRAN_TYPE, no]);
   };
   const post = async (db, no, v, empName) => {
     if (!POST_GL) return;
-    const n1 = `${empName} — ${TYPE_TXT[v.LS_TYPE]}${v.LEAVE_NO ? " " + v.LEAVE_NO : ""}${v.DAYS ? ` (${v.DAYS} days)` : ""}`.slice(0, 100);
-    const n2 = (v.NARRATION || v.PAY_REF || no).slice(0, 100);
+    const w = await narrWidths(db);
+    const n1 = `${empName} — ${TYPE_TXT[v.LS_TYPE]}${v.LEAVE_NO ? " " + v.LEAVE_NO : ""}${v.DAYS ? ` (${v.DAYS} days)` : ""}`.slice(0, w.n1);
+    const n2 = (v.NARRATION || v.PAY_REF || no).slice(0, w.n2);
     const lines = [];
     if (v.LS_TYPE === "A") lines.push([v.DR_ACC_CODE, v.AMOUNT, "D"]);
     else {
@@ -472,7 +486,7 @@ module.exports = function (connection) {
       if (v.EXP_AMT > 0) lines.push([v.EXP_ACC_CODE, v.EXP_AMT, "D"]);      // not yet provided → expense
     }
     // provision a/c Dr balance cleared: Dr expense / Cr provision (own narration on these two lines)
-    const clrNarr = `${empName} — provision a/c Dr balance (paid earlier, not provided) cleared to expense`.slice(0, 100);
+    const clrNarr = `${empName} — LS prov. Dr bal. cleared`.slice(0, w.n1);
     if (v.LS_TYPE !== "A" && v.CLR_AMT > 0) {
       lines.push([v.EXP_ACC_CODE, v.CLR_AMT, "D", clrNarr]);
       lines.push([v.DR_ACC_CODE, v.CLR_AMT, "C", clrNarr]);
