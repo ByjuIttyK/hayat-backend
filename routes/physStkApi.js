@@ -11,6 +11,12 @@ module.exports = function (connection) {
   const router = express.Router();
   const db = connection.promise();
   const LOC = "01"; // stock is kept in location 01 only
+  const SADJ_LEN = 10; // Stk.Adj voucher no is LPAD-ed with zeros to this width (e.g. 0000000123)
+  const padSadj = (num) => String(num).padStart(SADJ_LEN, "0");
+  const sadjNarr = (v, narration) => {
+    const t = String(narration || "").trim();
+    return t ? t : `Physical stock adj. - Count No ${v}`;
+  };
 
   const userOf = (req) =>
     (req.user && (req.user.username || req.user.user_name || req.user.USER_NAME || req.user.name)) ||
@@ -55,6 +61,8 @@ module.exports = function (connection) {
                h.sadj_vchr AS SADJ_VCHR,
                IFNULL(h.posted,'N') AS POSTED,
                h.narration AS NARRATION,
+               h.approved_by AS APPROVED_BY,
+               DATE_FORMAT(h.approved_on, '%Y-%m-%d') AS APPROVED_ON,
                (SELECT COUNT(*) FROM phy_stk_items i WHERE i.vchr_no = h.vchr_no) AS ITEMS,
                (SELECT COUNT(*) FROM phy_stk_items i WHERE i.vchr_no = h.vchr_no
                    AND i.phy_stock_qty IS NOT NULL) AS COUNTED
@@ -271,7 +279,7 @@ module.exports = function (connection) {
     try {
       await conn.beginTransaction();
       const [h] = await conn.query(
-        `SELECT IFNULL(posted,'N') AS POSTED, DATE_FORMAT(stock_date,'%Y-%m-%d') AS D
+        `SELECT IFNULL(posted,'N') AS POSTED, DATE_FORMAT(stock_date,'%Y-%m-%d') AS D, narration AS NARR
            FROM phy_stk_hdr WHERE vchr_no = ? FOR UPDATE`, [v]);
       if (!h.length) throw Object.assign(new Error(`Voucher ${v} not found`), { http: 404 });
       if (h[0].POSTED === "Y")
@@ -290,8 +298,8 @@ module.exports = function (connection) {
       if (lines.length) {
         const [a] = await conn.query(
           "SELECT IFNULL(MAX(CAST(VCHR_NO AS UNSIGNED)),0)+1 AS N FROM stk_adj_hdr");
-        sadj = String(a[0].N);
-        const narr = `Physical stock adj. - Count No ${v}`;
+        sadj = padSadj(a[0].N);
+        const narr = sadjNarr(v, h[0].NARR);
         await conn.query(
           `INSERT INTO stk_adj_hdr (VCHR_NO, VCHR_DATE, NARRATION, CREATED_BY, CREATED_ON)
            VALUES (?, ?, ?, ?, NOW())`, [sadj, date, narr, user]);
@@ -324,6 +332,87 @@ module.exports = function (connection) {
     } catch (e) {
       await conn.rollback().catch(() => {});
       console.error("phystk approve", e);
+      res.status(e.http || 500).json({ error: e.message });
+    } finally {
+      conn.release();
+    }
+  });
+
+  // ---------- update narration of an approved count (and its Stk.Adj voucher) ----------
+  // body: { NARRATION }
+  router.post("/phystk-narration/:vchr", async (req, res) => {
+    const v = req.params.vchr;
+    const user = userOf(req);
+    const narration = String((req.body && req.body.NARRATION) || "").slice(0, 200);
+    const conn = await db.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [h] = await conn.query(
+        "SELECT sadj_vchr AS SADJ FROM phy_stk_hdr WHERE vchr_no = ? FOR UPDATE", [v]);
+      if (!h.length) throw Object.assign(new Error(`Voucher ${v} not found`), { http: 404 });
+      await conn.query(
+        `UPDATE phy_stk_hdr SET narration = ?, LAST_EDITED_BY = ?, LAST_EDITED_ON = NOW()
+          WHERE vchr_no = ?`, [narration || null, user, v]);
+      const sadj = h[0].SADJ;
+      if (sadj) {
+        const narr = sadjNarr(v, narration);
+        await conn.query("UPDATE stk_adj_hdr SET NARRATION = ? WHERE VCHR_NO = ?", [narr, sadj]);
+        await conn.query("UPDATE stk_adj SET NARRATION = ? WHERE VCHR_NO = ?", [narr, sadj]);
+      }
+      await conn.commit();
+      res.json({ ok: true, SADJ_VCHR: sadj || null });
+    } catch (e) {
+      await conn.rollback().catch(() => {});
+      console.error("phystk narration", e);
+      res.status(e.http || 500).json({ error: e.message });
+    } finally {
+      conn.release();
+    }
+  });
+
+  // ---------- revoke approval: remove the Stk.Adj voucher, count back to draft ----------
+  router.post("/phystk-revoke/:vchr", async (req, res) => {
+    const v = req.params.vchr;
+    const user = userOf(req);
+    const conn = await db.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [h] = await conn.query(
+        `SELECT IFNULL(posted,'N') AS POSTED, sadj_vchr AS SADJ, DATE_FORMAT(stock_date,'%Y-%m-%d') AS D
+           FROM phy_stk_hdr WHERE vchr_no = ? FOR UPDATE`, [v]);
+      if (!h.length) throw Object.assign(new Error(`Voucher ${v} not found`), { http: 404 });
+      if (h[0].POSTED !== "Y")
+        throw Object.assign(new Error(`Voucher ${v} is not approved`), { http: 409 });
+
+      // not allowed when the count date is before the current accounting period
+      const [p] = await conn.query(
+        `SELECT DATE_FORMAT(START_DATE,'%d/%m/%Y') AS S,
+                (? < START_DATE) AS BEFORE_PERIOD
+           FROM ac_period LIMIT 1`, [h[0].D]);
+      if (p.length && Number(p[0].BEFORE_PERIOD) === 1)
+        throw Object.assign(
+          new Error(`Count date is before the current accounting period (starts ${p[0].S}) — approval cannot be revoked`),
+          { http: 409 });
+
+      const sadj = h[0].SADJ;
+      let lines = 0;
+      if (sadj) {
+        const [d] = await conn.query("DELETE FROM stk_adj WHERE VCHR_NO = ?", [sadj]);
+        lines = d.affectedRows || 0;
+        await conn.query("DELETE FROM stk_adj_hdr WHERE VCHR_NO = ?", [sadj]);
+      }
+      await conn.query(
+        `UPDATE phy_stk_hdr SET posted = 'N', sadj_vchr = NULL, approved_by = NULL, approved_on = NULL,
+                LAST_EDITED_BY = ?, LAST_EDITED_ON = NOW()
+          WHERE vchr_no = ?`, [user, v]);
+      await conn.query(
+        "UPDATE phy_stk_items SET posted = 'N', sadj_vchr = NULL WHERE vchr_no = ?", [v]);
+
+      await conn.commit();
+      res.json({ ok: true, SADJ_VCHR: sadj || null, LINES: lines });
+    } catch (e) {
+      await conn.rollback().catch(() => {});
+      console.error("phystk revoke", e);
       res.status(e.http || 500).json({ error: e.message });
     } finally {
       conn.release();
