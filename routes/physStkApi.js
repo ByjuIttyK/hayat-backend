@@ -11,13 +11,12 @@ module.exports = function (connection) {
   const router = express.Router();
   const db = connection.promise();
   const LOC = "01"; // stock is kept in location 01 only
-
-  // ---- G/L posting of the approved adjustment (07-Dec-2026) — tran_acc, voucher no = the SADJ no
-  //   net value > 0 (excess):   Dr Inventory - Stock Adjustment   Cr STK_ADJ_CONTRA_AC
-  //   net value < 0 (shortage): Dr STK_ADJ_CONTRA_AC              Cr Inventory - Stock Adjustment
-  const STK_ADJ_TRAN_TYPE = "36";
-  const INV_ADJ_AC = "121-001-0-003";      // Inventory - Stock Adjustment
-  const STK_ADJ_CONTRA_AC = "601-014-0-018"; // Inventory Variance A/c (gain / loss), 07-Dec-2026
+  const SADJ_LEN = 10; // Stk.Adj voucher no is LPAD-ed with zeros to this width (e.g. 0000000123)
+  const padSadj = (num) => String(num).padStart(SADJ_LEN, "0");
+  const sadjNarr = (v, narration) => {
+    const t = String(narration || "").trim();
+    return t ? t : `Physical stock adj. - Count No ${v}`;
+  };
 
   const userOf = (req) =>
     (req.user && (req.user.username || req.user.user_name || req.user.USER_NAME || req.user.name)) ||
@@ -62,20 +61,11 @@ module.exports = function (connection) {
                h.sadj_vchr AS SADJ_VCHR,
                IFNULL(h.posted,'N') AS POSTED,
                h.narration AS NARRATION,
+               h.approved_by AS APPROVED_BY,
+               DATE_FORMAT(h.approved_on, '%Y-%m-%d') AS APPROVED_ON,
                (SELECT COUNT(*) FROM phy_stk_items i WHERE i.vchr_no = h.vchr_no) AS ITEMS,
                (SELECT COUNT(*) FROM phy_stk_items i WHERE i.vchr_no = h.vchr_no
-                   AND i.phy_stock_qty IS NOT NULL) AS COUNTED,
-               (SELECT COUNT(*) FROM phy_stk_items i WHERE i.vchr_no = h.vchr_no
-                   AND i.phy_stock_qty IS NOT NULL AND ROUND(i.phy_stock_qty - i.comp_stock, 2) <> 0) AS DIFF_LINES,
-               (SELECT ROUND(IFNULL(SUM((i.phy_stock_qty - i.comp_stock) * IFNULL(i.avg_cost,0)),0),2)
-                  FROM phy_stk_items i WHERE i.vchr_no = h.vchr_no
-                   AND i.phy_stock_qty IS NOT NULL AND i.phy_stock_qty - i.comp_stock < 0) AS SHORT_VAL,
-               (SELECT ROUND(IFNULL(SUM((i.phy_stock_qty - i.comp_stock) * IFNULL(i.avg_cost,0)),0),2)
-                  FROM phy_stk_items i WHERE i.vchr_no = h.vchr_no
-                   AND i.phy_stock_qty IS NOT NULL AND i.phy_stock_qty - i.comp_stock > 0) AS EXCESS_VAL,
-               h.approved_by AS APPROVED_BY,
-               DATE_FORMAT(h.approved_on,'%d/%m/%Y') AS APPROVED_ON,
-               h.CREATED_BY AS CREATED_BY
+                   AND i.phy_stock_qty IS NOT NULL) AS COUNTED
           FROM phy_stk_hdr h
          ORDER BY CAST(h.vchr_no AS UNSIGNED) DESC`);
       res.json(rows);
@@ -289,7 +279,7 @@ module.exports = function (connection) {
     try {
       await conn.beginTransaction();
       const [h] = await conn.query(
-        `SELECT IFNULL(posted,'N') AS POSTED, DATE_FORMAT(stock_date,'%Y-%m-%d') AS D
+        `SELECT IFNULL(posted,'N') AS POSTED, DATE_FORMAT(stock_date,'%Y-%m-%d') AS D, narration AS NARR
            FROM phy_stk_hdr WHERE vchr_no = ? FOR UPDATE`, [v]);
       if (!h.length) throw Object.assign(new Error(`Voucher ${v} not found`), { http: 404 });
       if (h[0].POSTED === "Y")
@@ -305,12 +295,11 @@ module.exports = function (connection) {
           ORDER BY sr_no`, [v]);
 
       let sadj = null;
-      let glValue = 0;
       if (lines.length) {
         const [a] = await conn.query(
           "SELECT IFNULL(MAX(CAST(VCHR_NO AS UNSIGNED)),0)+1 AS N FROM stk_adj_hdr");
-        sadj = String(a[0].N);
-        const narr = `Physical stock adj. - Count No ${v}`;
+        sadj = padSadj(a[0].N);
+        const narr = sadjNarr(v, h[0].NARR);
         await conn.query(
           `INSERT INTO stk_adj_hdr (VCHR_NO, VCHR_DATE, NARRATION, CREATED_BY, CREATED_ON)
            VALUES (?, ?, ?, ?, NOW())`, [sadj, date, narr, user]);
@@ -330,37 +319,6 @@ module.exports = function (connection) {
           `INSERT INTO stk_adj
              (VCHR_NO, VCHR_DATE, LOC_CODE, ITEM_CODE, QTY, STD_COST, NARRATION, APPROVED, USER_NAME, SR_NO)
            VALUES ?`, [rows]);
-
-        // G/L: net value of the adjustment (qty × avg cost)
-        const value = r2(rows.reduce((t, x) => t + x[4] * x[5], 0));
-        glValue = value;
-        if (value !== 0) {
-          if (!STK_ADJ_CONTRA_AC) {
-            throw Object.assign(new Error(
-              `Stock adjustment value ${value.toFixed(2)} needs a contra account — set STK_ADJ_CONTRA_AC in routes/physStkApi.js`), { http: 400 });
-          }
-          const acs = await conn.query("SELECT AC_CODE FROM ac_list WHERE AC_CODE IN (?)", [[INV_ADJ_AC, STK_ADJ_CONTRA_AC]]);
-          const found = acs[0].map((a) => String(a.AC_CODE).trim());
-          const miss = [INV_ADJ_AC, STK_ADJ_CONTRA_AC].filter((c) => !found.includes(c));
-          if (miss.length) throw Object.assign(new Error(`Account ${miss.join(", ")} is not in the chart of accounts`), { http: 400 });
-
-          await conn.query(
-            "DELETE FROM tran_acc WHERE TRAN_TYPE = ? AND VCHR_NO = ?", [STK_ADJ_TRAN_TYPE, sadj]);
-          const amt = Math.abs(value);
-          const n1 = `Physical stock ${value > 0 ? "excess" : "shortage"} - Count No ${v}`.slice(0, 100);
-          const n2 = `${lines.length} item(s) adjusted at average cost`.slice(0, 100);
-          const gl = value > 0
-            ? [[INV_ADJ_AC, "D"], [STK_ADJ_CONTRA_AC, "C"]]
-            : [[STK_ADJ_CONTRA_AC, "D"], [INV_ADJ_AC, "C"]];
-          let sr = 0;
-          for (const [acc, dc] of gl) {
-            sr++;
-            await conn.query(
-              `INSERT INTO tran_acc (TRAN_TYPE, VCHR_NO, DATTE, ACC_CODE, AMOUNT, DB_CR, NARRATION1, NARRATION2, SR_NO)
-               VALUES (?,?,?,?,?,?,?,?,?)`,
-              [STK_ADJ_TRAN_TYPE, sadj, date, acc, amt, dc, n1, n2, sr]);
-          }
-        }
       }
 
       await conn.query(
@@ -370,7 +328,7 @@ module.exports = function (connection) {
         "UPDATE phy_stk_items SET posted = 'Y', sadj_vchr = ? WHERE vchr_no = ?", [sadj, v]);
 
       await conn.commit();
-      res.json({ ok: true, SADJ_VCHR: sadj, LINES: lines.length, GL_VALUE: glValue, TRAN_TYPE: STK_ADJ_TRAN_TYPE });
+      res.json({ ok: true, SADJ_VCHR: sadj, LINES: lines.length });
     } catch (e) {
       await conn.rollback().catch(() => {});
       console.error("phystk approve", e);
@@ -380,5 +338,125 @@ module.exports = function (connection) {
     }
   });
 
+  // ---------- update narration of an approved count (and its Stk.Adj voucher) ----------
+  // body: { NARRATION }
+  router.post("/phystk-narration/:vchr", async (req, res) => {
+    const v = req.params.vchr;
+    const user = userOf(req);
+    const narration = String((req.body && req.body.NARRATION) || "").slice(0, 200);
+    const conn = await db.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [h] = await conn.query(
+        "SELECT sadj_vchr AS SADJ FROM phy_stk_hdr WHERE vchr_no = ? FOR UPDATE", [v]);
+      if (!h.length) throw Object.assign(new Error(`Voucher ${v} not found`), { http: 404 });
+      await conn.query(
+        `UPDATE phy_stk_hdr SET narration = ?, LAST_EDITED_BY = ?, LAST_EDITED_ON = NOW()
+          WHERE vchr_no = ?`, [narration || null, user, v]);
+      const sadj = h[0].SADJ;
+      if (sadj) {
+        const narr = sadjNarr(v, narration);
+        await conn.query("UPDATE stk_adj_hdr SET NARRATION = ? WHERE VCHR_NO = ?", [narr, sadj]);
+        await conn.query("UPDATE stk_adj SET NARRATION = ? WHERE VCHR_NO = ?", [narr, sadj]);
+      }
+      await conn.commit();
+      res.json({ ok: true, SADJ_VCHR: sadj || null });
+    } catch (e) {
+      await conn.rollback().catch(() => {});
+      console.error("phystk narration", e);
+      res.status(e.http || 500).json({ error: e.message });
+    } finally {
+      conn.release();
+    }
+  });
+
+  // ---------- revoke approval: remove the Stk.Adj voucher, count back to draft ----------
+  router.post("/phystk-revoke/:vchr", async (req, res) => {
+    const v = req.params.vchr;
+    const user = userOf(req);
+    const conn = await db.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [h] = await conn.query(
+        `SELECT IFNULL(posted,'N') AS POSTED, sadj_vchr AS SADJ, DATE_FORMAT(stock_date,'%Y-%m-%d') AS D
+           FROM phy_stk_hdr WHERE vchr_no = ? FOR UPDATE`, [v]);
+      if (!h.length) throw Object.assign(new Error(`Voucher ${v} not found`), { http: 404 });
+      if (h[0].POSTED !== "Y")
+        throw Object.assign(new Error(`Voucher ${v} is not approved`), { http: 409 });
+
+      // not allowed when the count date is before the current accounting period
+      const [p] = await conn.query(
+        `SELECT DATE_FORMAT(START_DATE,'%d/%m/%Y') AS S,
+                (? < START_DATE) AS BEFORE_PERIOD
+           FROM ac_period LIMIT 1`, [h[0].D]);
+      if (p.length && Number(p[0].BEFORE_PERIOD) === 1)
+        throw Object.assign(
+          new Error(`Count date is before the current accounting period (starts ${p[0].S}) — approval cannot be revoked`),
+          { http: 409 });
+
+      const sadj = h[0].SADJ;
+      let lines = 0;
+      if (sadj) {
+        const [d] = await conn.query("DELETE FROM stk_adj WHERE VCHR_NO = ?", [sadj]);
+        lines = d.affectedRows || 0;
+        await conn.query("DELETE FROM stk_adj_hdr WHERE VCHR_NO = ?", [sadj]);
+      }
+      await conn.query(
+        `UPDATE phy_stk_hdr SET posted = 'N', sadj_vchr = NULL, approved_by = NULL, approved_on = NULL,
+                LAST_EDITED_BY = ?, LAST_EDITED_ON = NOW()
+          WHERE vchr_no = ?`, [user, v]);
+      await conn.query(
+        "UPDATE phy_stk_items SET posted = 'N', sadj_vchr = NULL WHERE vchr_no = ?", [v]);
+
+      await conn.commit();
+      res.json({ ok: true, SADJ_VCHR: sadj || null, LINES: lines });
+    } catch (e) {
+      await conn.rollback().catch(() => {});
+      console.error("phystk revoke", e);
+      res.status(e.http || 500).json({ error: e.message });
+    } finally {
+      conn.release();
+    }
+  });
+
+  // F9 item list for Physical Stock
+router.get("/phys-stk/item-lov", (req, res) => {
+  const words = String(req.query.q || "").trim().split(/\s+/).filter(Boolean).slice(0, 5);
+  const where = ["LOC_CODE = '01'"];
+  const args = [];
+  for (const w of words) {
+    where.push("(ITEM_CODE LIKE ? OR BAR_CODE LIKE ? OR ITEM_NAME1 LIKE ?)");
+    args.push(`%${w}%`, `%${w}%`, `%${w}%`);
+  }
+  const sql = `SELECT ITEM_CODE, BAR_CODE, ITEM_NAME1, ITEM_UNIT, CL_STOCK
+                 FROM item_mst
+                WHERE ${where.join(" AND ")}
+                ORDER BY ITEM_CODE
+                LIMIT 200`;
+  connection.query(sql, args, (err, rows) =>
+    err ? res.status(500).json({ error: err.message }) : res.json(rows)
+  );
+});
+// categories with item counts, for the Load Items picker
+router.get("/phys-stk/cats", (req, res) => {
+  const sql = `SELECT c.CAT_CODE, c.CAT_NAME, COUNT(i.ITEM_CODE) AS ITEMS
+                 FROM cat_mst c
+                 LEFT JOIN item_mst i ON i.CAT_CODE = c.CAT_CODE AND i.LOC_CODE = '01'
+                WHERE c.LOC_CODE = '01'
+                GROUP BY c.CAT_CODE, c.CAT_NAME
+                ORDER BY c.CAT_CODE`;
+  connection.query(sql, (err, rows) =>
+    err ? res.status(500).json({ error: err.message }) : res.json(rows)
+  );
+});
+
+// item codes of one category
+router.get("/phys-stk/cat-items", (req, res) => {
+  connection.query(
+    "SELECT ITEM_CODE FROM item_mst WHERE LOC_CODE = '01' AND CAT_CODE = ?",
+    [String(req.query.cat || "")],
+    (err, rows) => (err ? res.status(500).json({ error: err.message }) : res.json(rows.map((r) => r.ITEM_CODE)))
+  );
+});
   return router;
 };
