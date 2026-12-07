@@ -47,7 +47,6 @@ module.exports = function (connection) {
         FROM acc_mst
        ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
        ORDER BY REPORT_LN, ACC_CODE
-       LIMIT 5000
     `;
 
     connection.query(sql, params, (err, rows) => {

@@ -54,6 +54,18 @@
 //   POST   /leave-sal-pay
 //   PUT    /leave-sal-pay/:no
 //   DELETE /leave-sal-pay/:no
+// 07-Dec-2026 — PAYMENT APPROVAL. Saving no longer posts anything. Approval (POST /leave-sal-pay/:no/approve):
+//   1. clearance of a provision a/c Dr balance (CLR_AMT) → tran_acc TRAN_TYPE 16, voucher <LS_NO>-1 (e.g. LS26-001-1),
+//      dated on the last leave salary paid date (ledger start), not before the accounting period start;
+//   2. the payment → a normal Payment Voucher: vouchers + tran_acc TRAN_TYPE 04 with the next PV no (as save-payment),
+//      dated on the voucher date; REF_NO on vouchers = LS_NO.
+//      Cheque no + cheque date entered: cheque date after the voucher date → PDC — the PV credits P.D.C. Payable
+//      (PDC_PAYABLE) and a pdc_isu row is written (CHQ_BANK = the bank); otherwise current_chq (CHQ_BANK = PDC_CODE = the bank).
+//      No cheque date → bank transfer, no cheque row (cheque / ref. no. kept as a reference).
+//   Revoke (POST /leave-sal-pay/:no/revoke) removes both while the cheque is not realised and the dates are in the period.
+//   An approved voucher cannot be edited or deleted — revoke it first.
+//   Voucher nos are LS26-001 (3 digits) so <LS_NO>-1 fits tran_acc.VCHR_NO varchar(10).
+//   Needs sql: see sql/leave_sal_pay_approval.sql
 const express = require("express");
 const { engine } = require("./leaveApi");
 const { availableDays } = require("./leaveSalBasis");
@@ -63,6 +75,12 @@ const { ledgerAsOn } = require("./leaveSalLedgerApi");
 const LS_TRAN_TYPE = "16";            // tran_acc.TRAN_TYPE for leave salary payments
 const DEFAULT_CR = "111-011-0-001";   // R.A.K Bank (AED) — default Cr for a new voucher
 const POST_GL = true;
+const PV_TYPE = "04";                 // payment voucher tran type
+const PDC_PAYABLE = "201-002-0-001";  // P.D.C. Payable A/c — credited by a PV paid with a post-dated cheque
+// User Rights: who may approve / revoke. Wire to the User Rights check (right "LeaveSalPayApprove");
+// until then every signed-in user may approve.
+const APPROVE_RIGHT = "LeaveSalPayApprove";
+const canApprove = async (_req, _run) => true;
 const GL = {
   table: "tran_acc", tranType: "TRAN_TYPE", vchrNo: "VCHR_NO", date: "DATTE", acc: "ACC_CODE",
   amount: "AMOUNT", dbCr: "DB_CR", narr1: "NARRATION1", narr2: "NARRATION2", srNo: "SR_NO",
@@ -136,6 +154,8 @@ module.exports = function (connection) {
            v.DR_ACC_CODE, d.AC_HEAD AS DR_ACC_HEAD, v.CR_ACC_CODE, c.AC_HEAD AS CR_ACC_HEAD,
            v.ADV_ACC_CODE, ad.AC_HEAD AS ADV_ACC_HEAD, v.PAY_REF, v.NARRATION,
            v.PROV_AMT, v.EXP_AMT, v.EXP_ACC_CODE, xe.AC_HEAD AS EXP_ACC_HEAD, v.CLR_AMT,
+           DATE_FORMAT(v.CHQ_DATE, '%Y-%m-%d') AS CHQ_DATE, COALESCE(v.APPR_STATUS, 'N') AS APPR_STATUS, v.APPR_BY,
+           DATE_FORMAT(v.APPR_DT, '%Y-%m-%d %H:%i') AS APPR_DT, v.PV_NO, v.CLR_VCHR, DATE_FORMAT(v.CLR_DT, '%Y-%m-%d') AS CLR_DT,
            v.CREATED_BY, DATE_FORMAT(v.CREATED_DT, '%Y-%m-%d %H:%i') AS CREATED_DT, v.MODIFIED_BY
       FROM leave_sal_pay v
       JOIN emp_mst e              ON e.EMP_CODE = v.EMP_CODE
@@ -160,8 +180,11 @@ module.exports = function (connection) {
       `SELECT COALESCE(SUM(CASE WHEN ${GL.dbCr} = 'C' THEN ${GL.amount} ELSE -${GL.amount} END), 0) AS bal
          FROM ${GL.table}
         WHERE ${GL.acc} = ? AND ${GL.date} <= ?
-          AND NOT (${GL.tranType} = ? AND ${GL.vchrNo} = ?)`,
-      [lsAc, dt, LS_TRAN_TYPE, excl || ""]);
+          AND NOT EXISTS (SELECT 1 FROM leave_sal_pay x
+                           WHERE x.LS_NO = ?
+                             AND ((${GL.tranType} = ? AND ${GL.vchrNo} IN (x.LS_NO, COALESCE(x.CLR_VCHR, '')))
+                               OR (${GL.tranType} = ? AND ${GL.vchrNo} = COALESCE(x.PV_NO, ''))))`,
+      [lsAc, dt, excl || "", LS_TRAN_TYPE, PV_TYPE]);
     return r2(r[0]?.bal);
   };
 
@@ -251,11 +274,19 @@ module.exports = function (connection) {
     || null;
 
   // next voucher no for a year — MAX + 1 from the header table (the save-fabinv pattern)
-  // LS25-0001: 9 characters, as tran_acc.VCHR_NO is varchar(10) (03-Dec-2026, was LS2025-0001)
+  // LS26-001: 8 characters, so its clearance voucher LS26-001-1 fits tran_acc.VCHR_NO varchar(10)
+  // (07-Dec-2026, was LS26-0001; before that LS2025-0001). 999 vouchers a year.
   const nextNo = async (db, dt) => {
     const pre = `LS${dt.slice(2, 4)}-`;
-    const m = await run(db, "SELECT MAX(CAST(SUBSTRING(LS_NO, 6) AS UNSIGNED)) n FROM leave_sal_pay WHERE LS_NO LIKE ?", [pre + "%"]);
-    return pre + String((Number(m[0].n) || 0) + 1).padStart(4, "0");
+    const m = await run(db, "SELECT MAX(CAST(SUBSTRING(LS_NO, 6, 3) AS UNSIGNED)) n FROM leave_sal_pay WHERE LS_NO LIKE ?", [pre + "%"]);
+    const n = (Number(m[0].n) || 0) + 1;
+    if (n > 999) throw fail(400, `Leave salary voucher numbers for 20${dt.slice(2, 4)} are used up (999)`);
+    return pre + String(n).padStart(3, "0");
+  };
+  // next Payment Voucher no — the save-payment rule: MAX + 1 per tran type, 10 digits
+  const nextPvNo = async (db) => {
+    const r = await qc(db, "SELECT COALESCE(MAX(CAST(VCHR_NO AS UNSIGNED)), 0) + 1 AS n FROM vouchers WHERE TRAN_TYPE = ?", [PV_TYPE]);
+    return String(Number(r[0].n) || 1).padStart(10, "0");
   };
 
   // ---------------------------------------------------------------- list
@@ -327,24 +358,44 @@ module.exports = function (connection) {
     try {
       const no = String(req.params.no).trim().toUpperCase();
       const row = await rowOf(no);
-      let ledger = null;
+      let ledger = null; let ledStart = null;
       if (row.LS_TYPE !== "A") {
         const l = await ledgerAsOn((sql, p) => q(sql, p), row.EMP_CODE, row.LS_DT, no);
+        ledStart = l.start || null;
         ledger = { ...l.detail, lsAc: l.lsAc, lsAcHead: l.lsAcHead, warnings: l.warnings };
       } else {
         const e = await q(`SELECT e.EMP_CATG AS catg, c.catg_name AS catgName, DATE_FORMAT(e.APPT_DT,'%Y-%m-%d') AS joined
                              FROM emp_mst e LEFT JOIN emp_catg_mst c ON c.catg_code = e.EMP_CATG WHERE e.EMP_CODE = ?`, [row.EMP_CODE]);
         ledger = { ...(e[0] || {}), advanceOnly: true };
       }
-      // the accounting entry exactly as posted (tran_acc, type 16)
-      const entry = POST_GL ? await q(
+      // the accounting entries (07-Dec-2026): approved → as posted (clearance type 16 + PV type 04);
+      // pending → what approval will post
+      const postedLines = (tt, vn) => q(
         `SELECT t.${GL.srNo} AS SR_NO, t.${GL.acc} AS ACC_CODE, a.AC_HEAD, t.${GL.narr1} AS NARR,
                 CASE WHEN t.${GL.dbCr} = 'D' THEN t.${GL.amount} ELSE 0 END AS DR,
                 CASE WHEN t.${GL.dbCr} = 'C' THEN t.${GL.amount} ELSE 0 END AS CR
            FROM ${GL.table} t LEFT JOIN ac_list a ON a.AC_CODE = t.${GL.acc}
           WHERE t.${GL.tranType} = ? AND t.${GL.vchrNo} = ?
-          ORDER BY t.${GL.srNo}`, [LS_TRAN_TYPE, no]) : [];
-      res.json({ row, ledger, entry });
+          ORDER BY t.${GL.srNo}`, [tt, vn]);
+      const groups = [];
+      if (row.APPR_STATUS === "Y") {
+        if (row.CLR_VCHR) groups.push({ kind: "CLR", tranType: LS_TRAN_TYPE, vchr: row.CLR_VCHR, date: row.CLR_DT, posted: true, lines: await postedLines(LS_TRAN_TYPE, row.CLR_VCHR) });
+        if (row.PV_NO) groups.push({ kind: "PV", tranType: PV_TYPE, vchr: row.PV_NO, date: row.LS_DT, posted: true, lines: await postedLines(PV_TYPE, row.PV_NO) });
+        const own = await postedLines(LS_TRAN_TYPE, no);
+        if (own.length) groups.push({ kind: "JV", tranType: LS_TRAN_TYPE, vchr: no, date: row.LS_DT, posted: true, lines: own });
+      } else {
+        const v = normRow(row);
+        const e = entryOf(v, row.EMP_NAME || "", await narrWidths(null));
+        const codes = [...new Set([...e.clr, ...e.pay].map((l) => l[0]).filter(Boolean))];
+        const heads = codes.length ? await q("SELECT AC_CODE, AC_HEAD FROM ac_list WHERE AC_CODE IN (?)", [codes]) : [];
+        const asLines = (ls) => ls.map(([acc, amt, dc, n1], i) => ({
+          SR_NO: i + 1, ACC_CODE: acc, AC_HEAD: heads.find((h) => h.AC_CODE === acc)?.AC_HEAD || null, NARR: n1,
+          DR: dc === "D" ? amt : 0, CR: dc === "C" ? amt : 0,
+        }));
+        if (e.clr.length) groups.push({ kind: "CLR", tranType: LS_TRAN_TYPE, vchr: `${no}-1`, date: (isYmd(ledStart) ? ledStart : row.LS_DT), posted: false, lines: asLines(e.clr) });
+        if (e.pay.length) groups.push({ kind: Number(v.NET_PAY) > 0 ? "PV" : "JV", tranType: Number(v.NET_PAY) > 0 ? PV_TYPE : LS_TRAN_TYPE, vchr: null, date: row.LS_DT, posted: false, lines: asLines(e.pay) });
+      }
+      res.json({ row, ledger, groups, entry: groups.flatMap((g) => g.lines) });
     } catch (e) { send(res, e); }
   });
 
@@ -358,6 +409,7 @@ module.exports = function (connection) {
     DAYS: r2(b.DAYS), AMOUNT: r2(b.AMOUNT), ADV_ADJ: r2(b.ADV_ADJ),
     DR_ACC_CODE: str(b.DR_ACC_CODE, 20), CR_ACC_CODE: str(b.CR_ACC_CODE, 20), ADV_ACC_CODE: str(b.ADV_ACC_CODE, 20),
     PAY_REF: str(b.PAY_REF, 30), NARRATION: str(b.NARRATION, 200),
+    CHQ_DATE: isYmd(b.CHQ_DATE) ? b.CHQ_DATE : null,
   });
 
   const validate = async (db, v, cur) => {
@@ -447,6 +499,7 @@ module.exports = function (connection) {
     }
     if (!v.DR_ACC_CODE) throw fail(400, "Select the employee advance account (debit)");
     if (!v.CR_ACC_CODE) throw fail(400, "Select the bank / cash account (credit)");
+    if (v.CHQ_DATE && !v.PAY_REF) throw fail(400, "Enter the cheque no. for the cheque date");
     const bl = await bankList(db);
     if (!bl.some((b) => b.code === v.CR_ACC_CODE)) throw fail(400, `${v.CR_ACC_CODE} is not a bank / cash account in the Bank Master`);
     const codes = [v.DR_ACC_CODE, v.CR_ACC_CODE, v.ADV_ADJ > 0 ? v.ADV_ACC_CODE : null, v.EXP_ACC_CODE].filter(Boolean);
@@ -461,7 +514,7 @@ module.exports = function (connection) {
   let narrLen = null;
   const narrWidths = async (db) => {
     if (narrLen) return narrLen;
-    const r = await qc(db,
+    const r = await run(db,
       `SELECT COLUMN_NAME AS c, CHARACTER_MAXIMUM_LENGTH AS n FROM information_schema.COLUMNS
         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME IN (?, ?)`,
       [GL.table, GL.narr1, GL.narr2]);
@@ -474,37 +527,57 @@ module.exports = function (connection) {
     if (!POST_GL) return;
     await qc(db, `DELETE FROM ${GL.table} WHERE ${GL.tranType} = ? AND ${GL.vchrNo} = ?`, [LS_TRAN_TYPE, no]);
   };
-  const post = async (db, no, v, empName) => {
-    if (!POST_GL) return;
-    const w = await narrWidths(db);
+  // cheque kind: both cheque no and cheque date entered → PDC (dated after the voucher) or current cheque
+  const chqKind = (v) => (v.PAY_REF && v.CHQ_DATE ? (v.CHQ_DATE > v.LS_DT ? "PDC" : "CUR") : null);
+  const payCrAcc = (v) => (chqKind(v) === "PDC" ? PDC_PAYABLE : v.CR_ACC_CODE);
+
+  // the entries a voucher makes: clearance (type 16, <LS_NO>-1) and payment (PV, type 04)
+  const entryOf = (v, empName, w) => {
     const n1 = `${empName} — ${TYPE_TXT[v.LS_TYPE]}${v.LEAVE_NO ? " " + v.LEAVE_NO : ""}${v.DAYS ? ` (${v.DAYS} days)` : ""}`.slice(0, w.n1);
-    const n2 = (v.NARRATION || v.PAY_REF || no).slice(0, w.n2);
-    const lines = [];
-    if (v.LS_TYPE === "A") lines.push([v.DR_ACC_CODE, v.AMOUNT, "D"]);
-    else {
-      if (v.PROV_AMT > 0) lines.push([v.DR_ACC_CODE, v.PROV_AMT, "D"]);     // already provided
-      if (v.EXP_AMT > 0) lines.push([v.EXP_ACC_CODE, v.EXP_AMT, "D"]);      // not yet provided → expense
-    }
-    // provision a/c Dr balance cleared: Dr expense / Cr provision (own narration on these two lines)
+    const n2 = (v.NARRATION || v.PAY_REF || v.LS_NO || "").slice(0, w.n2);
     const clrNarr = `${empName} — LS prov. Dr bal. cleared`.slice(0, w.n1);
-    if (v.LS_TYPE !== "A" && v.CLR_AMT > 0) {
-      lines.push([v.EXP_ACC_CODE, v.CLR_AMT, "D", clrNarr]);
-      lines.push([v.DR_ACC_CODE, v.CLR_AMT, "C", clrNarr]);
+    const pay = []; const clr = [];
+    if (v.LS_TYPE === "A") pay.push([v.DR_ACC_CODE, v.AMOUNT, "D", n1]);
+    else {
+      if (v.PROV_AMT > 0) pay.push([v.DR_ACC_CODE, v.PROV_AMT, "D", n1]);     // already provided
+      if (v.EXP_AMT > 0) pay.push([v.EXP_ACC_CODE, v.EXP_AMT, "D", n1]);      // not yet provided → expense
     }
-    if (v.ADV_ADJ > 0) lines.push([v.ADV_ACC_CODE, v.ADV_ADJ, "C"]);
-    if (v.NET_PAY > 0) lines.push([v.CR_ACC_CODE, v.NET_PAY, "C"]);
+    if (v.ADV_ADJ > 0) pay.push([v.ADV_ACC_CODE, v.ADV_ADJ, "C", n1]);
+    if (v.NET_PAY > 0) pay.push([payCrAcc(v), v.NET_PAY, "C", n1]);
+    if (v.LS_TYPE !== "A" && v.CLR_AMT > 0) {                                // provision a/c Dr balance cleared
+      clr.push([v.EXP_ACC_CODE, v.CLR_AMT, "D", clrNarr]);
+      clr.push([v.DR_ACC_CODE, v.CLR_AMT, "C", clrNarr]);
+    }
+    return { pay, clr, n2 };
+  };
+
+  const insertLines = async (db, tranType, no, dt, lines, n2) => {
     let sr = 0;
-    for (const [acc, amt, dc, n1x] of lines) {
+    for (const [acc, amt, dc, n1] of lines) {
       sr += 1;
       await qc(db,
         `INSERT INTO ${GL.table} (${GL.tranType}, ${GL.vchrNo}, ${GL.date}, ${GL.acc}, ${GL.amount}, ${GL.dbCr}, ${GL.narr1}, ${GL.narr2}, ${GL.srNo})
          VALUES (?,?,?,?,?,?,?,?,?)`,
-        [LS_TRAN_TYPE, no, v.LS_DT, acc, amt, dc, n1x || n1, n2, sr]);
+        [tranType, no, dt, acc, amt, dc, n1, n2, sr]);
     }
   };
 
+  // a saved row as voucher values (numbers; vouchers saved before the split: all to provision)
+  const normRow = (r) => {
+    const v = { ...r };
+    ["DAYS", "AMOUNT", "ADV_ADJ", "NET_PAY", "PROV_AMT", "EXP_AMT", "CLR_AMT"].forEach((k) => { v[k] = r[k] == null ? null : r2(r[k]); });
+    if (v.LS_TYPE !== "A" && v.PROV_AMT == null) { v.PROV_AMT = v.AMOUNT; v.EXP_AMT = 0; }
+    v.CLR_AMT = v.CLR_AMT || 0; v.ADV_ADJ = v.ADV_ADJ || 0;
+    return v;
+  };
+
+  const period = async (db) => {
+    const p = await run(db, "SELECT DATE_FORMAT(START_DATE,'%Y-%m-%d') s, DATE_FORMAT(END_DATE,'%Y-%m-%d') e FROM ac_period LIMIT 1");
+    return p[0] || null;
+  };
+
   const COLS = ["LS_DT", "EMP_CODE", "LS_TYPE", "LEAVE_NO", "DAYS", "BASIC_SAL", "DAILY_RATE", "AMOUNT", "ADV_ADJ", "NET_PAY",
-    "DR_ACC_CODE", "CR_ACC_CODE", "ADV_ACC_CODE", "PAY_REF", "NARRATION", "PROV_AMT", "EXP_AMT", "EXP_ACC_CODE", "CLR_AMT"];
+    "DR_ACC_CODE", "CR_ACC_CODE", "ADV_ACC_CODE", "PAY_REF", "NARRATION", "PROV_AMT", "EXP_AMT", "EXP_ACC_CODE", "CLR_AMT", "CHQ_DATE"];
 
   // ---------------------------------------------------------------- add
   router.post("/leave-sal-pay", async (req, res) => {
@@ -515,18 +588,17 @@ module.exports = function (connection) {
         const v = readBody(req.body || {});
         try {
           no = await tx(async (db) => {
-            const c = await validate(db, v, null);
+            await validate(db, v, null);
             const newNo = await nextNo(db, v.LS_DT);
             await qc(db,
               `INSERT INTO leave_sal_pay (LS_NO, ${COLS.join(", ")}, TRAN_TYPE, CREATED_BY) VALUES (?, ${COLS.map(() => "?").join(", ")}, ?, ?)`,
               [newNo, ...COLS.map((k) => v[k]), POST_GL ? LS_TRAN_TYPE : null, user]);
-            await post(db, newNo, v, c.emp.EMP_NAME);
-            return newNo;
+            return newNo;                                              // posted on approval (07-Dec-2026)
           });
         } catch (e) { if (e.code !== "ER_DUP_ENTRY") throw e; }      // number taken by another user — retry
       }
       if (!no) throw fail(409, "Could not allocate a voucher number, please save again");
-      res.json({ ok: true, LS_NO: no, message: `Leave salary voucher ${no} saved`, row: await rowOf(no) });
+      res.json({ ok: true, LS_NO: no, message: `Leave salary voucher ${no} saved — pending approval`, row: await rowOf(no) });
     } catch (e) { send(res, e); }
   });
 
@@ -537,14 +609,14 @@ module.exports = function (connection) {
       await tx(async (db) => {
         const cur = (await qc(db, "SELECT * FROM leave_sal_pay WHERE LS_NO = ? FOR UPDATE", [no]))[0];
         if (!cur) throw fail(404, `Leave salary voucher ${no} not found`);
+        if (cur.APPR_STATUS === "Y") throw fail(409, `Voucher ${no} is approved (PV ${cur.PV_NO || "—"}) — revoke the approval before changing it`);
         const v = readBody(req.body || {});
-        const c = await validate(db, v, cur);
+        await validate(db, v, cur);
         await qc(db, `UPDATE leave_sal_pay SET ${COLS.map((k) => `${k} = ?`).join(", ")}, MODIFIED_BY = ? WHERE LS_NO = ?`,
           [...COLS.map((k) => v[k]), userOf(req), no]);
-        await unpost(db, no);
-        await post(db, no, v, c.emp.EMP_NAME);
+        await unpost(db, no);                                          // a posting from before approvals existed
       });
-      res.json({ ok: true, LS_NO: no, message: `Leave salary voucher ${no} saved`, row: await rowOf(no) });
+      res.json({ ok: true, LS_NO: no, message: `Leave salary voucher ${no} saved — pending approval`, row: await rowOf(no) });
     } catch (e) { send(res, e); }
   });
 
@@ -555,6 +627,7 @@ module.exports = function (connection) {
       await tx(async (db) => {
         const cur = (await qc(db, "SELECT * FROM leave_sal_pay WHERE LS_NO = ? FOR UPDATE", [no]))[0];
         if (!cur) throw fail(404, `Leave salary voucher ${no} not found`);
+        if (cur.APPR_STATUS === "Y") throw fail(409, `Voucher ${no} is approved (PV ${cur.PV_NO || "—"}) — revoke the approval before deleting it`);
         if (cur.LS_TYPE === "A") {
           const c = await ctxOf(cur.EMP_CODE, todayYmd(), no, db);
           if (c.openAdvance < -0.001) throw fail(400, "This advance is already adjusted on leave salary vouchers — delete or change those first");
@@ -563,6 +636,135 @@ module.exports = function (connection) {
         await unpost(db, no);
       });
       res.json({ ok: true, message: `Leave salary voucher ${no} deleted` });
+    } catch (e) { send(res, e); }
+  });
+
+  // ---------------------------------------------------------------- approve: clearance JV + Payment Voucher
+  router.post("/leave-sal-pay/:no/approve", async (req, res) => {
+    const no = String(req.params.no).trim().toUpperCase();
+    const user = userOf(req);
+    try {
+      if (!(await canApprove(req, run))) throw fail(403, "You have no right to approve leave salary payments (User Rights)");
+      let out = null;
+      for (let attempt = 0; attempt < 3 && !out; attempt++) {
+        try {
+          out = await tx(async (db) => {
+            const cur = (await qc(db,
+              `SELECT *, DATE_FORMAT(LS_DT,'%Y-%m-%d') AS LS_DT_S, DATE_FORMAT(CHQ_DATE,'%Y-%m-%d') AS CHQ_DATE_S
+                 FROM leave_sal_pay WHERE LS_NO = ? FOR UPDATE`, [no]))[0];
+            if (!cur) throw fail(404, `Leave salary voucher ${no} not found`);
+            if (cur.APPR_STATUS === "Y") throw fail(409, `Voucher ${no} is already approved (PV ${cur.PV_NO || "—"})`);
+            // re-checked against the books as they are now (provision balance may have moved since the save)
+            const v = readBody({ ...cur, LS_DT: cur.LS_DT_S, CHQ_DATE: cur.CHQ_DATE_S });
+            const c = await validate(db, v, cur);
+            v.LS_NO = no;
+            await qc(db, `UPDATE leave_sal_pay SET DR_ACC_CODE = ?, PROV_AMT = ?, EXP_AMT = ?, EXP_ACC_CODE = ?, CLR_AMT = ? WHERE LS_NO = ?`,
+              [v.DR_ACC_CODE, v.PROV_AMT, v.EXP_AMT, v.EXP_ACC_CODE, v.CLR_AMT, no]);
+            await unpost(db, no);                                      // a posting from before approvals existed
+            const w = await narrWidths(db);
+            const e = entryOf(v, c.emp.EMP_NAME, w);
+            const per = await period(db);
+
+            // 1. clearance — dated on the last leave salary paid date
+            let clrNo = null; let clrDt = null;
+            if (e.clr.length) {
+              clrNo = `${no}-1`;
+              if (clrNo.length > 10) throw fail(400, `Clearance voucher no ${clrNo} is longer than 10 characters — renumber ${no} as LSyy-nnn`);
+              clrDt = isYmd(c.ledger.start) ? c.ledger.start : v.LS_DT;
+              if (per && clrDt < per.s) clrDt = per.s;                 // not before the accounting period
+              if (clrDt > v.LS_DT) clrDt = v.LS_DT;
+              await qc(db, `DELETE FROM ${GL.table} WHERE ${GL.tranType} = ? AND ${GL.vchrNo} = ?`, [LS_TRAN_TYPE, clrNo]);
+              await insertLines(db, LS_TRAN_TYPE, clrNo, clrDt, e.clr, e.n2);
+            }
+
+            // 2. payment — a normal Payment Voucher on the voucher date
+            let pvNo = null;
+            const kind = chqKind(v);
+            if (v.NET_PAY > 0) {
+              pvNo = await nextPvNo(db);
+              const crAc = payCrAcc(v);
+              const crHead = (await qc(db, "SELECT AC_HEAD FROM ac_list WHERE AC_CODE = ?", [crAc]))[0]?.AC_HEAD || null;
+              const cut30 = (x) => { const t = String(x ?? "").trim().slice(0, 30); return t || null; };
+              const firstDr = e.pay.find((l) => l[2] === "D");
+              await qc(db,
+                `INSERT INTO vouchers
+                   (TRAN_TYPE, VCHR_NO, DATTE, CUST_CODE, ACC_CODE, ACC_CODE2, AMOUNT2, CUR_CODE, CONV_RATE,
+                    NARRATION1, PAID_TO, BANK_NAME, NARRATION2, AMOUNT_FRGN, AMOUNT, VCHR_TYPE, REF_NO, USERNAME, CREATED_BY)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+                [PV_TYPE, pvNo, v.LS_DT, crAc, firstDr ? firstDr[0] : v.DR_ACC_CODE, null, null, "01", 1,
+                  String(c.emp.EMP_NAME || "").slice(0, 100), String(c.emp.EMP_NAME || "").slice(0, 100), cut30(crHead),
+                  cut30(v.NARRATION || `${TYPE_TXT[v.LS_TYPE]} ${no}`), v.NET_PAY, v.NET_PAY, "M", no, user, user]);
+              await insertLines(db, PV_TYPE, pvNo, v.LS_DT, e.pay, e.n2);
+              if (kind === "PDC") {
+                await qc(db,
+                  `INSERT INTO pdc_isu (TRAN_TYPE, VCHR_NO, VCHR_DATE, CHQ_NO, CHQ_DATE, PDC_CODE, SUP_CODE, CHQ_BANK, AMOUNT, NARRATION, MAIN_SR_NO)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+                  [PV_TYPE, pvNo, v.LS_DT, v.PAY_REF, v.CHQ_DATE, PDC_PAYABLE, v.DR_ACC_CODE, v.CR_ACC_CODE, v.NET_PAY,
+                    String(c.emp.EMP_NAME || "").slice(0, 100), 1]);
+              } else if (kind === "CUR") {
+                await qc(db,
+                  `INSERT INTO current_chq (TRAN_TYPE, VCHR_NO, VCHR_DATE, CHQ_NO, CHQ_DATE, CHQ_BANK, PDC_CODE, SUP_CODE, AMOUNT, NARRATION, REALISED, MAIN_SR_NO)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,'N',?)`,
+                  [PV_TYPE, pvNo, v.LS_DT, v.PAY_REF, v.CHQ_DATE, v.CR_ACC_CODE, v.CR_ACC_CODE, v.DR_ACC_CODE, v.NET_PAY,
+                    String(c.emp.EMP_NAME || "").slice(0, 100), 1]);
+              }
+            } else if (e.pay.length) {
+              // nothing paid out (advance adjusted in full): the entry stays under the leave salary voucher no
+              await insertLines(db, LS_TRAN_TYPE, no, v.LS_DT, e.pay, e.n2);
+            }
+
+            await qc(db,
+              `UPDATE leave_sal_pay SET APPR_STATUS = 'Y', APPR_BY = ?, APPR_DT = NOW(), PV_NO = ?, CLR_VCHR = ?, CLR_DT = ?
+                WHERE LS_NO = ?`, [user, pvNo, clrNo, clrDt, no]);
+            return { pvNo, clrNo, clrDt, kind };
+          });
+        } catch (e) { if (e.code !== "ER_DUP_ENTRY") throw e; }       // PV no taken by another user — retry
+      }
+      if (!out) throw fail(409, "Could not allocate a Payment Voucher number, please approve again");
+      const parts = [
+        out.pvNo ? `Payment Voucher ${out.pvNo}${out.kind === "PDC" ? " (PDC)" : out.kind === "CUR" ? " (current cheque)" : ""}` : null,
+        out.clrNo ? `clearance ${out.clrNo} dated ${dmy(out.clrDt)}` : null,
+      ].filter(Boolean);
+      res.json({ ok: true, LS_NO: no, PV_NO: out.pvNo, CLR_VCHR: out.clrNo,
+        message: `Voucher ${no} approved — ${parts.join(" and ") || "posted"}`, row: await rowOf(no) });
+    } catch (e) { send(res, e); }
+  });
+
+  // ---------------------------------------------------------------- revoke approval
+  router.post("/leave-sal-pay/:no/revoke", async (req, res) => {
+    const no = String(req.params.no).trim().toUpperCase();
+    try {
+      if (!(await canApprove(req, run))) throw fail(403, "You have no right to revoke leave salary approvals (User Rights)");
+      const out = await tx(async (db) => {
+        const cur = (await qc(db,
+          `SELECT LS_NO, APPR_STATUS, PV_NO, CLR_VCHR, DATE_FORMAT(LS_DT,'%Y-%m-%d') AS D, DATE_FORMAT(CLR_DT,'%Y-%m-%d') AS CD
+             FROM leave_sal_pay WHERE LS_NO = ? FOR UPDATE`, [no]))[0];
+        if (!cur) throw fail(404, `Leave salary voucher ${no} not found`);
+        if (cur.APPR_STATUS !== "Y") throw fail(409, `Voucher ${no} is not approved`);
+        const per = await period(db);
+        for (const d of [cur.D, cur.CD].filter(Boolean)) {
+          if (per && (d < per.s || d > per.e)) throw fail(400, `${dmy(d)} is outside the accounting period ${dmy(per.s)} – ${dmy(per.e)} — the approval cannot be revoked`);
+        }
+        if (cur.PV_NO) {
+          const pdc = await qc(db, "SELECT CHQ_NO, REALISED, JV_NO_RLZ FROM pdc_isu WHERE TRAN_TYPE = ? AND VCHR_NO = ?", [PV_TYPE, cur.PV_NO]);
+          const cc = await qc(db, "SELECT CHQ_NO, REALISED, JV_NO_RLZ FROM current_chq WHERE TRAN_TYPE = ? AND VCHR_NO = ?", [PV_TYPE, cur.PV_NO]);
+          const done = [...pdc, ...cc].find((x) => x.REALISED === "Y" || x.JV_NO_RLZ);
+          if (done) throw fail(409, `Cheque ${done.CHQ_NO} of PV ${cur.PV_NO} is already realised${done.JV_NO_RLZ ? ` (JV ${done.JV_NO_RLZ})` : ""} — reverse that first`);
+          await qc(db, "DELETE FROM pdc_isu WHERE TRAN_TYPE = ? AND VCHR_NO = ?", [PV_TYPE, cur.PV_NO]);
+          await qc(db, "DELETE FROM current_chq WHERE TRAN_TYPE = ? AND VCHR_NO = ?", [PV_TYPE, cur.PV_NO]);
+          await qc(db, `DELETE FROM ${GL.table} WHERE ${GL.tranType} = ? AND ${GL.vchrNo} = ?`, [PV_TYPE, cur.PV_NO]);
+          await qc(db, "DELETE FROM vouchers WHERE TRAN_TYPE = ? AND VCHR_NO = ?", [PV_TYPE, cur.PV_NO]);
+        }
+        if (cur.CLR_VCHR) await qc(db, `DELETE FROM ${GL.table} WHERE ${GL.tranType} = ? AND ${GL.vchrNo} = ?`, [LS_TRAN_TYPE, cur.CLR_VCHR]);
+        await unpost(db, no);
+        await qc(db,
+          `UPDATE leave_sal_pay SET APPR_STATUS = 'N', APPR_BY = NULL, APPR_DT = NULL, PV_NO = NULL, CLR_VCHR = NULL, CLR_DT = NULL,
+                  MODIFIED_BY = ? WHERE LS_NO = ?`, [userOf(req), no]);
+        return cur;
+      });
+      const parts = [out.PV_NO ? `PV ${out.PV_NO}` : null, out.CLR_VCHR ? out.CLR_VCHR : null].filter(Boolean);
+      res.json({ ok: true, message: `Approval of ${no} revoked${parts.length ? ` — ${parts.join(" and ")} deleted` : ""}; voucher is pending again`,
+        row: await rowOf(no) });
     } catch (e) { send(res, e); }
   });
 
