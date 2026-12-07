@@ -35,6 +35,12 @@
 //   Cr ADV_ACC_CODE  ADV_ADJ       (L with an advance adjusted)
 //   Cr CR_ACC_CODE   NET_PAY       (bank / cash)
 //   The year-end provision JV then only needs: closing provision − book balance left in the provision a/c.
+//   07-Dec-2026 — L, E: a Dr balance on the provision a/c (e.g. leave salary paid earlier through CP straight to
+//   the provision, with nothing provided against it) is cleared on the voucher:
+//     Dr EXP_ACC_CODE  CLR_AMT   leave salary expense
+//     Cr DR_ACC_CODE   CLR_AMT   the employee's provision a/c  → its book balance is back to nil
+//   CLR_AMT = the provision a/c's Dr balance on the voucher date, this voucher left out (0 when nil / Cr).
+//   Needs sql: ALTER TABLE leave_sal_pay ADD CLR_AMT decimal(12,2) NULL AFTER EXP_ACC_CODE;
 //   Needs sql: ALTER TABLE leave_sal_pay ADD PROV_AMT decimal(12,2), ADD EXP_AMT decimal(12,2), ADD EXP_ACC_CODE varchar(20);
 //   Vouchers saved before this keep their single Dr line until edited (PROV_AMT null = all to provision).
 //
@@ -129,7 +135,7 @@ module.exports = function (connection) {
            v.DAYS, v.BASIC_SAL, v.DAILY_RATE, v.AMOUNT, v.ADV_ADJ, v.NET_PAY,
            v.DR_ACC_CODE, d.AC_HEAD AS DR_ACC_HEAD, v.CR_ACC_CODE, c.AC_HEAD AS CR_ACC_HEAD,
            v.ADV_ACC_CODE, ad.AC_HEAD AS ADV_ACC_HEAD, v.PAY_REF, v.NARRATION,
-           v.PROV_AMT, v.EXP_AMT, v.EXP_ACC_CODE, xe.AC_HEAD AS EXP_ACC_HEAD,
+           v.PROV_AMT, v.EXP_AMT, v.EXP_ACC_CODE, xe.AC_HEAD AS EXP_ACC_HEAD, v.CLR_AMT,
            v.CREATED_BY, DATE_FORMAT(v.CREATED_DT, '%Y-%m-%d %H:%i') AS CREATED_DT, v.MODIFIED_BY
       FROM leave_sal_pay v
       JOIN emp_mst e              ON e.EMP_CODE = v.EMP_CODE
@@ -330,7 +336,15 @@ module.exports = function (connection) {
                              FROM emp_mst e LEFT JOIN emp_catg_mst c ON c.catg_code = e.EMP_CATG WHERE e.EMP_CODE = ?`, [row.EMP_CODE]);
         ledger = { ...(e[0] || {}), advanceOnly: true };
       }
-      res.json({ row, ledger });
+      // the accounting entry exactly as posted (tran_acc, type 16)
+      const entry = POST_GL ? await q(
+        `SELECT t.${GL.srNo} AS SR_NO, t.${GL.acc} AS ACC_CODE, a.AC_HEAD, t.${GL.narr1} AS NARR,
+                CASE WHEN t.${GL.dbCr} = 'D' THEN t.${GL.amount} ELSE 0 END AS DR,
+                CASE WHEN t.${GL.dbCr} = 'C' THEN t.${GL.amount} ELSE 0 END AS CR
+           FROM ${GL.table} t LEFT JOIN ac_list a ON a.AC_CODE = t.${GL.acc}
+          WHERE t.${GL.tranType} = ? AND t.${GL.vchrNo} = ?
+          ORDER BY t.${GL.srNo}`, [LS_TRAN_TYPE, no]) : [];
+      res.json({ row, ledger, entry });
     } catch (e) { send(res, e); }
   });
 
@@ -416,14 +430,20 @@ module.exports = function (connection) {
       v.DR_ACC_CODE = c.ledger.lsAc;
       v.PROV_AMT = r2(Math.min(v.AMOUNT, Math.max(0, c.split.provBook)));
       v.EXP_AMT = r2(v.AMOUNT - v.PROV_AMT);
-      v.EXP_ACC_CODE = v.EXP_AMT > 0 ? c.split.expAc : null;
+      // Dr balance on the provision a/c (paid earlier without a provision) → cleared to expense on this voucher
+      v.CLR_AMT = c.split.provBook < -0.005 ? r2(-c.split.provBook) : 0;
+      v.EXP_ACC_CODE = v.EXP_AMT > 0 || v.CLR_AMT > 0 ? c.split.expAc : null;
       if (v.EXP_AMT > 0 && !v.EXP_ACC_CODE) {
         throw fail(400, `${v.EXP_AMT.toFixed(2)} of this payment is not provided in the books yet (provision a/c ${c.ledger.lsAc} `
           + `balance ${c.split.provBook.toFixed(2)}) — set the Leave Salary Exp. A/c (LS_EXP_AC) for category `
           + `${c.split.catg || "?"} in the Employee Category Master`);
       }
+      if (v.CLR_AMT > 0 && !v.EXP_ACC_CODE) {
+        throw fail(400, `Provision a/c ${c.ledger.lsAc} has a Dr balance of ${v.CLR_AMT.toFixed(2)} to clear to leave salary expense — `
+          + `set the Leave Salary Exp. A/c (LS_EXP_AC) for category ${c.split.catg || "?"} in the Employee Category Master`);
+      }
     } else {
-      v.PROV_AMT = 0; v.EXP_AMT = 0; v.EXP_ACC_CODE = null;
+      v.PROV_AMT = 0; v.EXP_AMT = 0; v.EXP_ACC_CODE = null; v.CLR_AMT = 0;
     }
     if (!v.DR_ACC_CODE) throw fail(400, "Select the employee advance account (debit)");
     if (!v.CR_ACC_CODE) throw fail(400, "Select the bank / cash account (credit)");
@@ -451,20 +471,26 @@ module.exports = function (connection) {
       if (v.PROV_AMT > 0) lines.push([v.DR_ACC_CODE, v.PROV_AMT, "D"]);     // already provided
       if (v.EXP_AMT > 0) lines.push([v.EXP_ACC_CODE, v.EXP_AMT, "D"]);      // not yet provided → expense
     }
+    // provision a/c Dr balance cleared: Dr expense / Cr provision (own narration on these two lines)
+    const clrNarr = `${empName} — provision a/c Dr balance (paid earlier, not provided) cleared to expense`.slice(0, 100);
+    if (v.LS_TYPE !== "A" && v.CLR_AMT > 0) {
+      lines.push([v.EXP_ACC_CODE, v.CLR_AMT, "D", clrNarr]);
+      lines.push([v.DR_ACC_CODE, v.CLR_AMT, "C", clrNarr]);
+    }
     if (v.ADV_ADJ > 0) lines.push([v.ADV_ACC_CODE, v.ADV_ADJ, "C"]);
     if (v.NET_PAY > 0) lines.push([v.CR_ACC_CODE, v.NET_PAY, "C"]);
     let sr = 0;
-    for (const [acc, amt, dc] of lines) {
+    for (const [acc, amt, dc, n1x] of lines) {
       sr += 1;
       await qc(db,
         `INSERT INTO ${GL.table} (${GL.tranType}, ${GL.vchrNo}, ${GL.date}, ${GL.acc}, ${GL.amount}, ${GL.dbCr}, ${GL.narr1}, ${GL.narr2}, ${GL.srNo})
          VALUES (?,?,?,?,?,?,?,?,?)`,
-        [LS_TRAN_TYPE, no, v.LS_DT, acc, amt, dc, n1, n2, sr]);
+        [LS_TRAN_TYPE, no, v.LS_DT, acc, amt, dc, n1x || n1, n2, sr]);
     }
   };
 
   const COLS = ["LS_DT", "EMP_CODE", "LS_TYPE", "LEAVE_NO", "DAYS", "BASIC_SAL", "DAILY_RATE", "AMOUNT", "ADV_ADJ", "NET_PAY",
-    "DR_ACC_CODE", "CR_ACC_CODE", "ADV_ACC_CODE", "PAY_REF", "NARRATION", "PROV_AMT", "EXP_AMT", "EXP_ACC_CODE"];
+    "DR_ACC_CODE", "CR_ACC_CODE", "ADV_ACC_CODE", "PAY_REF", "NARRATION", "PROV_AMT", "EXP_AMT", "EXP_ACC_CODE", "CLR_AMT"];
 
   // ---------------------------------------------------------------- add
   router.post("/leave-sal-pay", async (req, res) => {
