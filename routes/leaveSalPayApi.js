@@ -755,8 +755,22 @@ module.exports = function (connection) {
           if (done) throw fail(409, `Cheque ${done.CHQ_NO} of PV ${cur.PV_NO} is already realised${done.JV_NO_RLZ ? ` (JV ${done.JV_NO_RLZ})` : ""} — reverse that first`);
           await qc(db, "DELETE FROM pdc_isu WHERE TRAN_TYPE = ? AND VCHR_NO = ?", [PV_TYPE, cur.PV_NO]);
           await qc(db, "DELETE FROM current_chq WHERE TRAN_TYPE = ? AND VCHR_NO = ?", [PV_TYPE, cur.PV_NO]);
-          await qc(db, `DELETE FROM ${GL.table} WHERE ${GL.tranType} = ? AND ${GL.vchrNo} = ?`, [PV_TYPE, cur.PV_NO]);
-          await qc(db, "DELETE FROM vouchers WHERE TRAN_TYPE = ? AND VCHR_NO = ?", [PV_TYPE, cur.PV_NO]);
+          // the last PV is deleted; an earlier one is CANCELLED (amounts 0, CAN_CEL = 'Y') so the PV series keeps no gap
+          const mx = await qc(db, "SELECT MAX(CAST(VCHR_NO AS UNSIGNED)) AS n FROM vouchers WHERE TRAN_TYPE = ? FOR UPDATE", [PV_TYPE]);
+          const isLast = Number(mx[0]?.n) === Number(cur.PV_NO);
+          if (isLast) {
+            await qc(db, `DELETE FROM ${GL.table} WHERE ${GL.tranType} = ? AND ${GL.vchrNo} = ?`, [PV_TYPE, cur.PV_NO]);
+            await qc(db, "DELETE FROM vouchers WHERE TRAN_TYPE = ? AND VCHR_NO = ?", [PV_TYPE, cur.PV_NO]);
+          } else {
+            const w = await narrWidths(db);
+            const note = `CANCELLED - ${no} approval revoked`;
+            await qc(db, `UPDATE ${GL.table} SET ${GL.amount} = 0, ${GL.narr2} = ? WHERE ${GL.tranType} = ? AND ${GL.vchrNo} = ?`,
+              [note.slice(0, w.n2), PV_TYPE, cur.PV_NO]);
+            await qc(db,
+              `UPDATE vouchers SET AMOUNT = 0, AMOUNT_FRGN = 0, AMOUNT2 = NULL, CAN_CEL = 'Y', NARRATION2 = ?
+                WHERE TRAN_TYPE = ? AND VCHR_NO = ?`, [note.slice(0, 30), PV_TYPE, cur.PV_NO]);
+          }
+          cur.PV_DONE = isLast ? "deleted" : "cancelled";
         }
         if (cur.CLR_VCHR) await qc(db, `DELETE FROM ${GL.table} WHERE ${GL.tranType} = ? AND ${GL.vchrNo} = ?`, [LS_TRAN_TYPE, cur.CLR_VCHR]);
         await unpost(db, no);
@@ -765,8 +779,8 @@ module.exports = function (connection) {
                   MODIFIED_BY = ? WHERE LS_NO = ?`, [userOf(req), no]);
         return cur;
       });
-      const parts = [out.PV_NO ? `PV ${out.PV_NO}` : null, out.CLR_VCHR ? out.CLR_VCHR : null].filter(Boolean);
-      res.json({ ok: true, message: `Approval of ${no} revoked${parts.length ? ` — ${parts.join(" and ")} deleted` : ""}; voucher is pending again`,
+      const parts = [out.PV_NO ? `PV ${out.PV_NO} ${out.PV_DONE}` : null, out.CLR_VCHR ? `${out.CLR_VCHR} deleted` : null].filter(Boolean);
+      res.json({ ok: true, message: `Approval of ${no} revoked${parts.length ? ` — ${parts.join(", ")}` : ""}; voucher is pending again`,
         row: await rowOf(no) });
     } catch (e) { send(res, e); }
   });
