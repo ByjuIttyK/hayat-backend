@@ -330,5 +330,23 @@ module.exports = function (connection) {
     }
   });
 
+  // F9 item list for Physical Stock
+router.get("/phys-stk/item-lov", (req, res) => {
+  const words = String(req.query.q || "").trim().split(/\s+/).filter(Boolean).slice(0, 5);
+  const where = ["LOC_CODE = '01'"];
+  const args = [];
+  for (const w of words) {
+    where.push("(ITEM_CODE LIKE ? OR BAR_CODE LIKE ? OR ITEM_NAME1 LIKE ?)");
+    args.push(`%${w}%`, `%${w}%`, `%${w}%`);
+  }
+  const sql = `SELECT ITEM_CODE, BAR_CODE, ITEM_NAME1, ITEM_UNIT, CL_STOCK
+                 FROM item_mst
+                WHERE ${where.join(" AND ")}
+                ORDER BY ITEM_CODE
+                LIMIT 200`;
+  connection.query(sql, args, (err, rows) =>
+    err ? res.status(500).json({ error: err.message }) : res.json(rows)
+  );
+});
   return router;
 };
