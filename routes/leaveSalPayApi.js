@@ -299,6 +299,9 @@ module.exports = function (connection) {
       const types = String(req.query.type || "").split(",").map((s) => s.trim().toUpperCase()).filter((s) => ["L", "E", "A"].includes(s));
       if (types.length) { where.push("v.LS_TYPE IN (?)"); p.push(types); }
       if (req.query.leave) { where.push("v.LEAVE_NO = ?"); p.push(String(req.query.leave).trim().toUpperCase()); }
+      // approval status (07-Dec-2026): appr=N pending, appr=Y approved
+      const appr = String(req.query.appr || "").toUpperCase();
+      if (appr === "Y" || appr === "N") { where.push("COALESCE(v.APPR_STATUS, 'N') = ?"); p.push(appr); }
       const rows = await q(`${ROW_SQL} WHERE ${where.join(" AND ")} ORDER BY v.LS_DT DESC, v.LS_NO DESC LIMIT 3000`, p);
       res.json({ rows });
     } catch (e) { send(res, e); }
