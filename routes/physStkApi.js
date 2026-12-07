@@ -348,5 +348,26 @@ router.get("/phys-stk/item-lov", (req, res) => {
     err ? res.status(500).json({ error: err.message }) : res.json(rows)
   );
 });
+// categories with item counts, for the Load Items picker
+router.get("/phys-stk/cats", (req, res) => {
+  const sql = `SELECT c.CAT_CODE, c.CAT_NAME, COUNT(i.ITEM_CODE) AS ITEMS
+                 FROM cat_mst c
+                 LEFT JOIN item_mst i ON i.CAT_CODE = c.CAT_CODE AND i.LOC_CODE = '01'
+                WHERE c.LOC_CODE = '01'
+                GROUP BY c.CAT_CODE, c.CAT_NAME
+                ORDER BY c.CAT_CODE`;
+  connection.query(sql, (err, rows) =>
+    err ? res.status(500).json({ error: err.message }) : res.json(rows)
+  );
+});
+
+// item codes of one category
+router.get("/phys-stk/cat-items", (req, res) => {
+  connection.query(
+    "SELECT ITEM_CODE FROM item_mst WHERE LOC_CODE = '01' AND CAT_CODE = ?",
+    [String(req.query.cat || "")],
+    (err, rows) => (err ? res.status(500).json({ error: err.message }) : res.json(rows.map((r) => r.ITEM_CODE)))
+  );
+});
   return router;
 };
