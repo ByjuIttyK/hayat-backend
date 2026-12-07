@@ -64,7 +64,18 @@ module.exports = function (connection) {
                h.narration AS NARRATION,
                (SELECT COUNT(*) FROM phy_stk_items i WHERE i.vchr_no = h.vchr_no) AS ITEMS,
                (SELECT COUNT(*) FROM phy_stk_items i WHERE i.vchr_no = h.vchr_no
-                   AND i.phy_stock_qty IS NOT NULL) AS COUNTED
+                   AND i.phy_stock_qty IS NOT NULL) AS COUNTED,
+               (SELECT COUNT(*) FROM phy_stk_items i WHERE i.vchr_no = h.vchr_no
+                   AND i.phy_stock_qty IS NOT NULL AND ROUND(i.phy_stock_qty - i.comp_stock, 2) <> 0) AS DIFF_LINES,
+               (SELECT ROUND(IFNULL(SUM((i.phy_stock_qty - i.comp_stock) * IFNULL(i.avg_cost,0)),0),2)
+                  FROM phy_stk_items i WHERE i.vchr_no = h.vchr_no
+                   AND i.phy_stock_qty IS NOT NULL AND i.phy_stock_qty - i.comp_stock < 0) AS SHORT_VAL,
+               (SELECT ROUND(IFNULL(SUM((i.phy_stock_qty - i.comp_stock) * IFNULL(i.avg_cost,0)),0),2)
+                  FROM phy_stk_items i WHERE i.vchr_no = h.vchr_no
+                   AND i.phy_stock_qty IS NOT NULL AND i.phy_stock_qty - i.comp_stock > 0) AS EXCESS_VAL,
+               h.approved_by AS APPROVED_BY,
+               DATE_FORMAT(h.approved_on,'%d/%m/%Y') AS APPROVED_ON,
+               h.CREATED_BY AS CREATED_BY
           FROM phy_stk_hdr h
          ORDER BY CAST(h.vchr_no AS UNSIGNED) DESC`);
       res.json(rows);
