@@ -8023,3 +8023,5 @@ app.use("/api", require("./routes/physStkApi")(connection));
 app.use("/api", require("./routes/jobPanelDocs")(connection));
 //
 app.use("/api", require("./routes/bankStEntry")(connection));
+//
+app.use("/api", require("./routes/accruedOtApi")(connection));
