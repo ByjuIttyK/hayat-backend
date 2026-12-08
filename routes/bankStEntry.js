@@ -1,13 +1,16 @@
 // routes/bankStEntry.js — Bank Statement Entries (RV / PV / Bank-charge JV from the statement)
 // Register in HayatDb.js:  app.use("/api", require("./routes/bankStEntry")(connection));
+// Needs:                   npm i pdfjs-dist@4   (statement PDF is read on the server, rakStatementPdf.js)
 //
 //   GET  /api/bank-st-entry/config
 //   GET  /api/bank-st-entry/ac-search?q=
+//   POST /api/bank-st-entry/parse-pdf        (body = PDF bytes)                → statement rows
 //   POST /api/bank-st-entry/check            { bankCode, refs[] }      → posted refs + saved rules
 //   GET  /api/bank-st-entry/open-docs/:acCode?side=C|S                 → open invoices for settlement
 //   POST /api/bank-st-entry/generate         { bankCode, user, vouchers[], jvDays[], rules[] }
 
 const express = require("express");
+const { parseRakStatement } = require("./rakStatementPdf");
 
 // ── CHECK THESE AGAINST YOUR DATABASE ─────────────────────────────────────────
 const CFG = {
@@ -31,6 +34,19 @@ const r2 = (n) => Math.round(Number(n) * 100) / 100;
 module.exports = function (connection) {
   const router = express.Router();
   const pool = () => connection.promise();
+
+  // PDF bytes in the body (Content-Type: application/pdf) — not JSON, so the global
+  // express.json() size limit does not apply.
+  router.post("/bank-st-entry/parse-pdf",
+    express.raw({ type: "application/pdf", limit: "25mb" }),
+    async (req, res) => {
+      if (!Buffer.isBuffer(req.body) || !req.body.length) return res.status(400).send("No PDF received");
+      try {
+        res.json(await parseRakStatement(req.body));
+      } catch (e) {
+        res.status(422).send(`Could not read the PDF: ${e.message}`);
+      }
+    });
 
   router.get("/bank-st-entry/config", async (_req, res) => {
     try {
