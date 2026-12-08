@@ -8021,3 +8021,5 @@ app.use("/api", authMiddleware, require("./routes/jobLedgerApi")(connection));
 app.use("/api", require("./routes/physStkApi")(connection));
 //
 app.use("/api", require("./routes/jobPanelDocs")(connection));
+//
+app.use("/api", require("./routes/bankStEntry")(connection));
