@@ -1,5 +1,6 @@
 // Year-end Physical Stock (PhysStk) — phy_stk_hdr / phy_stk_items
-// Approve pushes the differences to stk_adj_hdr / stk_adj so they show in the Stock Ledger.
+// Approve pushes the differences to stk_adj_hdr / stk_adj so they show in the Stock Ledger,
+// and posts the net value to tran_acc (tran type 36). Revoke removes both.
 //
 // Register in HayatDb.js:
 //   const physStkApi = require("./routes/physStkApi");
@@ -11,6 +12,40 @@ module.exports = function (connection) {
   const router = express.Router();
   const db = connection.promise();
   const LOC = "01"; // stock is kept in location 01 only
+
+  // ---- G/L posting of the approved adjustment (08-Dec-2026) — tran_acc, voucher no = the padded Stk.Adj no
+  //   net value > 0 (excess):   Dr Inventory - Stock Adjustment   Cr Inventory Variance
+  //   net value < 0 (shortage): Dr Inventory Variance             Cr Inventory - Stock Adjustment
+  // Revoke Approval deletes this entry together with the Stk.Adj voucher.
+  const STK_ADJ_TRAN_TYPE = "36";
+  const INV_ADJ_AC = "121-001-0-003";        // Inventory - Stock Adjustment
+  const STK_ADJ_CONTRA_AC = "601-014-0-018"; // Inventory Variance A/c (gain / loss)
+
+  async function postGl(conn, v, sadj, date, rows) {
+    const value = r2(rows.reduce((t, x) => t + Number(x[4]) * Number(x[5]), 0));
+    await conn.query("DELETE FROM tran_acc WHERE TRAN_TYPE = ? AND VCHR_NO = ?", [STK_ADJ_TRAN_TYPE, sadj]);
+    if (value === 0) return 0;
+    const [acs] = await conn.query("SELECT AC_CODE FROM ac_list WHERE AC_CODE IN (?)", [[INV_ADJ_AC, STK_ADJ_CONTRA_AC]]);
+    const found = acs.map((a) => String(a.AC_CODE).trim());
+    const miss = [INV_ADJ_AC, STK_ADJ_CONTRA_AC].filter((c) => !found.includes(c));
+    if (miss.length)
+      throw Object.assign(new Error(`Account ${miss.join(", ")} is not in the chart of accounts`), { http: 400 });
+    const amt = Math.abs(value);
+    const n1 = `Physical stock ${value > 0 ? "excess" : "shortage"} - Count No ${v}`.slice(0, 100);
+    const n2 = `${rows.length} item(s) adjusted at average cost`.slice(0, 100);
+    const gl = value > 0
+      ? [[INV_ADJ_AC, "D"], [STK_ADJ_CONTRA_AC, "C"]]
+      : [[STK_ADJ_CONTRA_AC, "D"], [INV_ADJ_AC, "C"]];
+    let sr = 0;
+    for (const [acc, dc] of gl) {
+      sr++;
+      await conn.query(
+        `INSERT INTO tran_acc (TRAN_TYPE, VCHR_NO, DATTE, ACC_CODE, AMOUNT, DB_CR, NARRATION1, NARRATION2, SR_NO)
+         VALUES (?,?,?,?,?,?,?,?,?)`,
+        [STK_ADJ_TRAN_TYPE, sadj, date, acc, amt, dc, n1, n2, sr]);
+    }
+    return value;
+  }
   const SADJ_LEN = 10; // Stk.Adj voucher no is LPAD-ed with zeros to this width (e.g. 0000000123)
   const padSadj = (num) => String(num).padStart(SADJ_LEN, "0");
   const sadjNarr = (v, narration) => {
@@ -295,6 +330,7 @@ module.exports = function (connection) {
           ORDER BY sr_no`, [v]);
 
       let sadj = null;
+      let glValue = 0;
       if (lines.length) {
         const [a] = await conn.query(
           "SELECT IFNULL(MAX(CAST(VCHR_NO AS UNSIGNED)),0)+1 AS N FROM stk_adj_hdr");
@@ -319,6 +355,8 @@ module.exports = function (connection) {
           `INSERT INTO stk_adj
              (VCHR_NO, VCHR_DATE, LOC_CODE, ITEM_CODE, QTY, STD_COST, NARRATION, APPROVED, USER_NAME, SR_NO)
            VALUES ?`, [rows]);
+
+        glValue = await postGl(conn, v, sadj, date, rows);
       }
 
       await conn.query(
@@ -328,7 +366,7 @@ module.exports = function (connection) {
         "UPDATE phy_stk_items SET posted = 'Y', sadj_vchr = ? WHERE vchr_no = ?", [sadj, v]);
 
       await conn.commit();
-      res.json({ ok: true, SADJ_VCHR: sadj, LINES: lines.length });
+      res.json({ ok: true, SADJ_VCHR: sadj, LINES: lines.length, GL_VALUE: glValue, TRAN_TYPE: STK_ADJ_TRAN_TYPE });
     } catch (e) {
       await conn.rollback().catch(() => {});
       console.error("phystk approve", e);
@@ -400,6 +438,7 @@ module.exports = function (connection) {
         const [d] = await conn.query("DELETE FROM stk_adj WHERE VCHR_NO = ?", [sadj]);
         lines = d.affectedRows || 0;
         await conn.query("DELETE FROM stk_adj_hdr WHERE VCHR_NO = ?", [sadj]);
+        await conn.query("DELETE FROM tran_acc WHERE TRAN_TYPE = ? AND VCHR_NO = ?", [STK_ADJ_TRAN_TYPE, sadj]);
       }
       await conn.query(
         `UPDATE phy_stk_hdr SET posted = 'N', sadj_vchr = NULL, approved_by = NULL, approved_on = NULL,
