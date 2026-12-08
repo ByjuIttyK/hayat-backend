@@ -14,7 +14,16 @@
  *   GET  /api/sadj-nextno        → { VchrNo: "0000000012" }
  *   GET  /api/sadjhdr/:vchrNo    → [{ VCHR_NO, VCHR_DATE, NARRATION }]
  *   GET  /api/sadjitems/:vchrNo  → [{ SR_NO, ITEM_CODE, ITEM_NAME, ... }]
- *   POST /api/save-sadj          → { ok, VchrNo, lines }
+ *   POST /api/save-sadj          → { ok, VchrNo, lines, GL_VALUE, TRAN_TYPE }
+ *
+ * ── G/L posting (08-Dec-2026) — same as the Physical Stock approval ──────
+ *   Every save re-posts the voucher's net value (Σ QTY × STD_COST) to
+ *   tran_acc as TRAN_TYPE 36, voucher no = the Stk.Adj no:
+ *     net > 0 (excess)   Dr 121-001-0-003 Inventory - Stock Adjustment
+ *                        Cr 601-014-0-018 Inventory Variance
+ *     net < 0 (shortage) the other way round;  net = 0 → no entry.
+ *   Vouchers created by a Physical Stock approval (phy_stk_hdr.sadj_vchr)
+ *   can't be edited here — revoke the approval on the Physical Stock screen.
  *
  * ── Tables (as created) ──────────────────────────────────────────────────
  *   stk_adj_hdr : VCHR_NO varchar(10) NOT NULL, VCHR_DATE datetime,
@@ -37,6 +46,10 @@ const ITEM_NAME_COL = "ITEM_NAME";
 const DOC_WIDTH = 10;            // VCHR_NO is varchar(10), zero padded
 const SR_WIDTH = 4;              // SR_NO is varchar(4), zero padded
 const DEFAULT_LOC = "01";        // location the screen defaults to
+
+const STK_ADJ_TRAN_TYPE = "36";
+const INV_ADJ_AC = "121-001-0-003";        // Inventory - Stock Adjustment
+const STK_ADJ_CONTRA_AC = "601-014-0-018"; // Inventory Variance A/c (gain / loss)
 
 module.exports = function (connection) {
   const router = express.Router();
@@ -72,6 +85,40 @@ module.exports = function (connection) {
       `SELECT COALESCE(MAX(CAST(TRIM(VCHR_NO) AS UNSIGNED)), 0) AS mx FROM ${HDR}`
     );
     return pad(Number(rows[0].mx) + 1, DOC_WIDTH);
+  };
+
+  /** error with an HTTP status and a message the screen shows as is */
+  const userErr = (status, message) => Object.assign(new Error(message), { http: status, userMsg: message });
+
+  /** Re-post the voucher's net value to tran_acc (tran type 36). Returns the net value. */
+  const postGl = async (conn, vchrNo, vchrDate, narration) => {
+    await conn.query("DELETE FROM tran_acc WHERE TRAN_TYPE = ? AND VCHR_NO = ?", [STK_ADJ_TRAN_TYPE, vchrNo]);
+    const [t] = await conn.query(
+      `SELECT ROUND(COALESCE(SUM(QTY * STD_COST), 0), 2) AS VAL, COUNT(*) AS N
+         FROM ${DTL} WHERE TRIM(VCHR_NO) = TRIM(?)`, [vchrNo]);
+    const value = Number(t[0].VAL) || 0;
+    if (Math.abs(value) < 0.005) return 0;
+
+    const [acs] = await conn.query("SELECT AC_CODE FROM ac_list WHERE AC_CODE IN (?)", [[INV_ADJ_AC, STK_ADJ_CONTRA_AC]]);
+    const found = acs.map((a) => String(a.AC_CODE).trim());
+    const miss = [INV_ADJ_AC, STK_ADJ_CONTRA_AC].filter((c) => !found.includes(c));
+    if (miss.length) throw userErr(400, `Account ${miss.join(", ")} is not in the chart of accounts`);
+
+    const amt = Math.abs(value);
+    const n1 = (narration || `Stock adjustment ${value > 0 ? "excess" : "shortage"}`).slice(0, 100);
+    const n2 = `Stk.Adj ${vchrNo} - ${t[0].N} line(s) - net ${value > 0 ? "excess" : "shortage"}`.slice(0, 100);
+    const gl = value > 0
+      ? [[INV_ADJ_AC, "D"], [STK_ADJ_CONTRA_AC, "C"]]
+      : [[STK_ADJ_CONTRA_AC, "D"], [INV_ADJ_AC, "C"]];
+    let sr = 0;
+    for (const [acc, dc] of gl) {
+      sr++;
+      await conn.query(
+        `INSERT INTO tran_acc (TRAN_TYPE, VCHR_NO, DATTE, ACC_CODE, AMOUNT, DB_CR, NARRATION1, NARRATION2, SR_NO)
+         VALUES (?,?,?,?,?,?,?,?,?)`,
+        [STK_ADJ_TRAN_TYPE, vchrNo, vchrDate, acc, amt, dc, n1, n2, sr]);
+    }
+    return value;
   };
 
   const fail = (res, err, where, msg) => {
@@ -162,17 +209,26 @@ module.exports = function (connection) {
       );
 
       if (mode === "EDIT") {
-        if (!existing.length) {
-          if (canTransact) await conn.rollback();
-          return res.status(404).json({ message: `Voucher ${vchrNo} was not found` });
-        }
+        if (!existing.length) throw userErr(404, `Voucher ${vchrNo} was not found`);
+        // vouchers made by a Physical Stock approval stay in step with their count
+        const [ps] = await conn.query(
+          "SELECT vchr_no AS V FROM phy_stk_hdr WHERE TRIM(sadj_vchr) = TRIM(?) LIMIT 1", [vchrNo]);
+        if (ps.length)
+          throw userErr(409, `Voucher ${vchrNo} was created by Physical Stock count ${ps[0].V} — revoke that approval to change it`);
         await conn.query(
           `UPDATE ${HDR} SET VCHR_DATE = ?, NARRATION = ? WHERE TRIM(VCHR_NO) = TRIM(?)`,
           [vchrDate, narration, vchrNo]
         );
       } else {
-        // ADD — the number may have been taken since the screen was opened
+        // ADD — the number may have been taken since the screen was opened;
+        // a plain number from getMaxDoc is zero padded like the Physical Stock ones
+        if (/^\d+$/.test(vchrNo)) vchrNo = pad(Number(vchrNo), DOC_WIDTH);
         if (!vchrNo || existing.length) vchrNo = await nextVoucherNo(conn);
+        else {
+          const [taken] = await conn.query(
+            `SELECT 1 FROM ${HDR} WHERE TRIM(VCHR_NO) = TRIM(?)`, [vchrNo]);
+          if (taken.length) vchrNo = await nextVoucherNo(conn);
+        }
         await conn.query(
           `INSERT INTO ${HDR} (VCHR_NO, VCHR_DATE, NARRATION) VALUES (?, ?, ?)`,
           [vchrNo, vchrDate, narration]
@@ -222,12 +278,16 @@ module.exports = function (connection) {
         console.warn("[save-sadj] cost fill skipped:", e.sqlMessage || e.message);
       }
 
+      // G/L: net value after the cost fill above
+      const glValue = await postGl(conn, vchrNo, vchrDate, narration);
+
       if (canTransact) await conn.commit();
-      res.json({ ok: true, VchrNo: vchrNo, lines: values.length });
+      res.json({ ok: true, VchrNo: vchrNo, lines: values.length, GL_VALUE: glValue, TRAN_TYPE: STK_ADJ_TRAN_TYPE });
     } catch (err) {
       if (conn && canTransact) {
         try { await conn.rollback(); } catch (e) { /* ignore */ }
       }
+      if (err && err.userMsg) return res.status(err.http || 400).json({ message: err.userMsg });
       fail(res, err, "save-sadj", "Could not save the stock adjustment");
     } finally {
       if (conn && canTransact && conn.release) conn.release();
