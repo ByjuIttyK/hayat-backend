@@ -38,11 +38,21 @@ module.exports = function (connection) {
             ORDER BY h.INV_DATE, d.INV_NO, d.SR_NO`,
           [jobNo]
         ),
-        // fab_do_hdr / fab_do_dtl keep the DO number in INV_NO and its date in INV_DATE
+        // fab_do_hdr / fab_do_dtl keep the DO number in INV_NO and its date in INV_DATE.
+        // Older DO lines have no PANEL_NO: take it from the job's panel whose PANEL_REF
+        // equals the line description, and flag it (PANEL_GUESS = 'Y'). Still blank →
+        // the screen shows that line under every panel.
         q(
           `SELECT d.INV_NO AS DO_NO,
                   DATE_FORMAT(h.INV_DATE, '%Y-%m-%d') AS DO_DATE,
-                  d.SR_NO, d.PANEL_NO, d.ITEM_CODE, d.INV_ITEM_DESC,
+                  d.SR_NO,
+                  COALESCE(NULLIF(TRIM(d.PANEL_NO), ''),
+                           (SELECT jp.SR_NO FROM job_panels jp
+                             WHERE jp.JOB_NO = h.JOB_NO
+                               AND UPPER(TRIM(jp.PANEL_REF)) = UPPER(TRIM(d.INV_ITEM_DESC))
+                             ORDER BY jp.SR_NO LIMIT 1)) AS PANEL_NO,
+                  CASE WHEN NULLIF(TRIM(d.PANEL_NO), '') IS NULL THEN 'Y' ELSE 'N' END AS PANEL_GUESS,
+                  d.ITEM_CODE, d.INV_ITEM_DESC,
                   d.INV_QTY, d.INV_UNIT
              FROM fab_do_dtl d
              JOIN fab_do_hdr h ON h.INV_NO = d.INV_NO

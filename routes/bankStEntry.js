@@ -2,38 +2,167 @@
 // Register in HayatDb.js:  app.use("/api", require("./routes/bankStEntry")(connection));
 // Needs:                   npm i pdfjs-dist@4   (statement PDF is read on the server, rakStatementPdf.js)
 //
-//   GET  /api/bank-st-entry/config
-//   GET  /api/bank-st-entry/ac-search?q=
-//   POST /api/bank-st-entry/parse-pdf        (body = PDF bytes)                → statement rows
-//   POST /api/bank-st-entry/check            { bankCode, refs[] }      → posted refs + saved rules
-//   GET  /api/bank-st-entry/open-docs/:acCode?side=C|S                 → open invoices for settlement
-//   POST /api/bank-st-entry/generate         { bankCode, user, vouchers[], jvDays[], rules[] }
+//   GET    /api/bank-st-entry/config
+//   GET    /api/bank-st-entry/ac-search?q=
+//   POST   /api/bank-st-entry/parse-pdf             (body = PDF bytes)               → statement rows
+//   POST   /api/bank-st-entry/check                 { bankCode, refs[] }     → posted refs + saved rules
+//   GET    /api/bank-st-entry/next-nos                                       → provisional numbers
+//   GET    /api/bank-st-entry/open-docs/:acCode?side=C|S                     → open invoices for settlement
+//
+// 08-Dec-2026 — one statement upload = one BATCH (bank_st_batch + bank_st_batch_dtl), see bankStBatch.sql
+//   GET    /api/bank-st-entry/list?from=&to=        list screen (BankStList) — one row per upload
+//   GET    /api/bank-st-entry/batch/:no             batch + its lines (EDIT / VIEW)
+//   POST   /api/bank-st-entry/batch/save            { batchNo?, version?, hdr, lines[] }          Save: batch only
+//   POST   /api/bank-st-entry/batch/approve         { batchNo?, version?, hdr, lines[], rules[] } Save + post
+//   POST   /api/bank-st-entry/batch/:no/approve     { version }  Approve from the list (the batch as saved)
+//   POST   /api/bank-st-entry/batch/:no/revoke      { version }  delete its vouchers, back to Saved
+//   DELETE /api/bank-st-entry/batch/:no?version=    batch and the vouchers it generated
+//
+//   Save    writes the batch and its lines. Nothing goes to vouchers / tran_acc.
+//   Approve saves, then posts every ticked line that has a type and an account:
+//             RV 03 / PV 04 — one voucher per line;  Bank charges JV 26 — one JV per voucher date.
+//           The voucher no. is stored on the line (TRAN_TYPE, VCHR_NO). Approving again after an EDIT
+//           regenerates each voucher whose content changed UNDER ITS STORED NUMBER; unchanged vouchers are
+//           left untouched. A charge line moved to another date joins that date's JV (its number if the
+//           batch has one, else a new one); a JV left with no lines is deleted. An unticked line loses its
+//           voucher.
+//   Locked  a voucher matched in Bank Reconciliation (gl_bank_txn_link), settled against by another
+//           document (adj_dtl) or with its on-account balance used (rcp_on_acc) cannot be changed or
+//           deleted from here — Save / Approve / Delete are refused until that is undone.
+//   Period  every voucher created, changed or deleted must fall inside ac_period.
+//   Revoke  deletes the vouchers and releases their numbers; the lines keep accounts, dates and ticks.
+//   Users   bank_st_batch.VERSION: a batch changed by another user since it was opened is refused (409).
+//   bank_st_entry_log is no longer written — bank_st_batch_dtl holds the same information.
 
 const express = require("express");
+const crypto = require("crypto");
 const { parseRakStatement } = require("./rakStatementPdf");
 
 // ── CHECK THESE AGAINST YOUR DATABASE ─────────────────────────────────────────
 const CFG = {
-  TT: { RV: "03", PV: "04", JV: "05" },
-  // JV numbers are unique across JV types: list every tran type that shares the JV series.
-  JV_SERIES: ["05"],
+  TT: { RV: "03", PV: "04", JV: "26" },           // bank-charge JVs: tran type 26 (was 05, 08-Dec-2026)
+  // JV numbers: every tran type that shares the bank-charge JV number series (26 has its own series)
+  JV_SERIES: ["26"],
   VCHR_LEN: 10,                                   // tran_acc.VCHR_NO is varchar(10), zero-padded
   INPUT_VAT_ACC: process.env.INPUT_VAT_ACC || "", // Input VAT G/L code for "INCL. VAT" charges
-  NARR_LEN: 100,                                  // tran_acc.NARRATION1/2 length
-  REF_LEN: 30,                                    // tran_acc.REF_NO / vouchers.REF_NO length
+  NARR_LEN: 80,                                   // tran_acc.NARRATION1/2 varchar(80)
+  REF_LEN: 20,                                    // tran_acc.REF_NO varchar(20)
+  BATCH_PREFIX: "BSE",                            // batch no. BSE-2026-0001
+  RECO_TABLE: "gl_bank_txn_link",                 // Bank Reconciliation matches (TRAN_TYPE, VCHR_NO)
 };
-// vouchers header columns written on each new voucher
-const VOUCHER_COLS = ["TRAN_TYPE", "VCHR_NO", "VCHR_DATE", "NARRATION", "REF_NO", "CREATED_BY", "CREATED_ON"];
+// vouchers header: each value goes to the first of its candidate columns that exists in the table
+// (read from information_schema once), so the insert follows the real table.
+const VOUCHER_FIELDS = {
+  TRAN_TYPE:      ["TRAN_TYPE"],
+  VCHR_NO:        ["VCHR_NO"],
+  DATE:           ["DATTE", "VCHR_DATE", "VCHR_DT"],
+  NARRATION:      ["NARRATION", "NARRATION1"],
+  REF_NO:         ["REF_NO"],
+  MAIN_SR_NO:     ["MAIN_SR_NO"],
+  CREATED_BY:     ["CREATED_BY"],
+  CREATED_ON:     ["CREATED_ON"],
+  LAST_EDITED_BY: ["LAST_EDITED_BY"],
+  LAST_EDITED_ON: ["LAST_EDITED_ON"],
+};
 // ──────────────────────────────────────────────────────────────────────────────
 
+const POSTABLE = ["RV", "PV", "JV"];
 const isCustomer = (c) => /^.[A-Za-z]{2}/.test(c || "");
 const isSupplier = (c) => /^.[A-Za-z][0-9]/.test(c || "");
 const cut = (s, n) => String(s ?? "").slice(0, n);
 const r2 = (n) => Math.round(Number(n) * 100) / 100;
+const isoDate = (d) => (/^\d{4}-\d{2}-\d{2}/.test(String(d || "")) ? String(d).slice(0, 10) : null);
+const keyOf = (tt, no) => `${tt}|${no}`;
+const httpErr = (status, message) => Object.assign(new Error(message), { status });
+const userOf = (req) =>
+  cut((req.user && (req.user.USER_NAME || req.user.username || req.user.user_name)) || (req.body && req.body.user) || "ERP_USER", 30);
+const lineAmt = (l) => r2(Number(l.credit || 0) + Number(l.debit || 0));
+const settleKey = (s) => (s || []).filter(x => Number(x.amt) > 0)
+  .map(x => [String(x.tranType), String(x.vchrNo), r2(x.amt)]).sort((a, b) => String(a).localeCompare(String(b)));
+/** fingerprint of a voucher's content — stored on its lines when posted, compared on the next Approve */
+const voucherSig = (v) => crypto.createHash("sha1").update(JSON.stringify([
+  v.tt, v.date, v.lines.map(l => [l.lineNo, l.accCode, lineAmt(l), l.vat ? 1 : 0, l.desc, l.ref, settleKey(l.settle)]),
+])).digest("hex");
+
+/** a statement line from the screen → normalised */
+const normLine = (l, i) => ({
+  lineNo: Number(l.lineNo) || i + 1,
+  txnDate: isoDate(l.txnDate || l.date),
+  txnId: cut(l.txnId, 20) || null,
+  chqNo: cut(l.chqNo, 20) || null,
+  ref: cut(l.ref || l.txnId, CFG.REF_LEN),
+  desc: cut(l.desc, 250),
+  debit: r2(l.debit || 0),
+  credit: r2(l.credit || 0),
+  type: ["RV", "PV", "JV", "CHQ"].includes(l.type) ? l.type : "CHQ",
+  accCode: l.accCode ? cut(String(l.accCode).trim(), 20) : null,
+  accHead: cut(l.accHead, 100) || null,
+  vat: !!l.vat,
+  vchrDate: isoDate(l.vchrDate) || isoDate(l.txnDate || l.date),
+  settle: Array.isArray(l.settle) ? l.settle.filter(s => Number(s.amt) > 0) : [],
+  fromRule: cut(l.fromRule, 5) || null,
+  sel: !!l.sel,
+});
+/** bank_st_batch_dtl row → line */
+const dtlToLine = (r) => ({
+  lineNo: r.LINE_NO, txnDate: r.TXN_DATE, txnId: r.TXN_ID, chqNo: r.CHQ_NO, ref: r.REF_NO, desc: r.DESCRIPTION || "",
+  debit: Number(r.DEBIT) || 0, credit: Number(r.CREDIT) || 0, type: r.LINE_TYPE, accCode: r.ACC_CODE, accHead: r.ACC_HEAD,
+  vat: r.VAT_SPLIT === "Y", vchrDate: r.VCHR_DATE,
+  settle: (() => { try { return JSON.parse(r.SETTLE_JSON || "[]"); } catch { return []; } })(),
+  fromRule: r.FROM_RULE || "", sel: r.SELECTED === "Y",
+  tranType: r.TRAN_TYPE || null, vchrNo: r.VCHR_NO || null, postedSig: r.POSTED_SIG || null,
+});
+/** line will be posted on Approve */
+const isPosting = (l) =>
+  l.sel && POSTABLE.includes(l.type) && !!l.accCode && lineAmt(l) > 0 &&
+  (l.type === "RV" ? l.credit > 0 : l.debit > 0);
 
 module.exports = function (connection) {
   const router = express.Router();
   const pool = () => connection.promise();
+
+  // vouchers columns → { col, len } per VOUCHER_FIELDS key (cached)
+  let voucherMap = null;
+  const getVoucherMap = async (conn) => {
+    if (voucherMap) return voucherMap;
+    const [cols] = await conn.query(
+      `SELECT UPPER(COLUMN_NAME) AS C, CHARACTER_MAXIMUM_LENGTH AS L FROM information_schema.columns
+        WHERE table_schema = DATABASE() AND LOWER(table_name) = 'vouchers'`);
+    const have = new Map(cols.map(c => [c.C, c.L]));
+    const m = {};
+    for (const [k, cands] of Object.entries(VOUCHER_FIELDS)) {
+      const col = cands.find(c => have.has(c));
+      if (col) m[k] = { col, len: have.get(col) };
+    }
+    for (const need of ["TRAN_TYPE", "VCHR_NO", "DATE"])
+      if (!m[need]) throw new Error(`vouchers table has no ${VOUCHER_FIELDS[need].join(" / ")} column`);
+    return (voucherMap = m);
+  };
+
+  /** runs fn(conn) in a transaction; a number taken by another user at the same moment → retried */
+  async function inTx(fn) {
+    for (let attempt = 1; ; attempt++) {
+      const conn = await pool().getConnection();
+      try {
+        await conn.beginTransaction();
+        const out = await fn(conn);
+        await conn.commit();
+        return out;
+      } catch (e) {
+        await conn.rollback().catch(() => {});
+        const clash = !e.status && (e.code === "ER_DUP_ENTRY" || e.code === "ER_LOCK_DEADLOCK");
+        if (clash && attempt < 3) continue;
+        if (clash) throw httpErr(409, "Another user is posting at the same moment — please try again");
+        throw e;
+      } finally {
+        conn.release();
+      }
+    }
+  }
+  const fail = (res, e) => {
+    if (!e.status) console.error("[bank-st-entry]", e);
+    res.status(e.status || 500).send(e.status ? e.message : e.sqlMessage || e.message);
+  };
 
   // PDF bytes in the body (Content-Type: application/pdf) — not JSON, so the global
   // express.json() size limit does not apply.
@@ -82,8 +211,9 @@ module.exports = function (connection) {
       let posted = [];
       if (refs.length) {
         const [r] = await pool().query(
-          `SELECT DISTINCT REF_NO, TRAN_TYPE, VCHR_NO FROM tran_acc
-            WHERE ACC_CODE = ? AND REF_NO IN (?)`, [bankCode, refs]);
+          `SELECT REF_NO, TRAN_TYPE, VCHR_NO, DATE_FORMAT(MIN(DATTE),'%Y-%m-%d') AS VCHR_DATE FROM tran_acc
+            WHERE ACC_CODE = ? AND REF_NO IN (?)
+            GROUP BY REF_NO, TRAN_TYPE, VCHR_NO`, [bankCode, refs]);
         posted = r;
       }
       const [rules] = await pool().query(
@@ -91,6 +221,21 @@ module.exports = function (connection) {
            FROM bank_st_rule WHERE BANK_CODE = ?
           ORDER BY USE_COUNT DESC, IFNULL(LAST_EDITED_ON, CREATED_ON) DESC`, [bankCode]);
       res.json({ posted, rules });
+    } catch (e) { res.status(500).send(e.message); }
+  });
+
+  // Next free number of each series — for the provisional numbers shown on screen.
+  // The real numbers are taken at Approve (another user may post in between).
+  router.get("/bank-st-entry/next-nos", async (_req, res) => {
+    try {
+      const out = {};
+      for (const [k, tt] of Object.entries(CFG.TT)) {
+        const series = k === "JV" ? CFG.JV_SERIES : [tt];
+        const [[m]] = await pool().query(
+          "SELECT IFNULL(MAX(CAST(VCHR_NO AS UNSIGNED)),0) + 1 AS N FROM vouchers WHERE TRAN_TYPE IN (?)", [series]);
+        out[k] = Number(m.N);
+      }
+      res.json(out);
     } catch (e) { res.status(500).send(e.message); }
   });
 
@@ -113,60 +258,397 @@ module.exports = function (connection) {
     } catch (e) { res.status(500).send(e.message); }
   });
 
-  // ── Generate ────────────────────────────────────────────────────────────────
-  // vouchers[] : { kind:'RV'|'PV', date, ref, desc, amount, accCode, settle:[{tranType,vchrNo,amt}] }
-  // jvDays[]   : { date, lines:[{ ref, desc, amount, accCode, vatSplit }] }   one JV per day
-  // rules[]    : { keyType, ruleKey, needWord, entryType, accCode, accHead, vatSplit }
-  router.post("/bank-st-entry/generate", async (req, res) => {
-    const { bankCode, user = "ERP_USER", vouchers = [], jvDays = [], rules = [] } = req.body || {};
-    if (!bankCode) return res.status(400).send("bankCode required");
-    if (!vouchers.length && !jvDays.length) return res.status(400).send("Nothing selected");
+  // ══ Batches ════════════════════════════════════════════════════════════════
 
-    // validate input before touching the database
-    for (const v of vouchers) {
-      if (!["RV", "PV"].includes(v.kind) || !v.accCode || !(Number(v.amount) > 0) || !v.ref)
-        return res.status(400).send(`Incomplete line ${v.ref || ""}`);
-      const st = (v.settle || []).reduce((s, x) => s + Number(x.amt || 0), 0);
-      if (st - Number(v.amount) > 0.005) return res.status(400).send(`Settlement exceeds amount on ${v.ref}`);
-    }
-    for (const d of jvDays) for (const l of d.lines) {
-      if (!l.accCode || !(Number(l.amount) > 0) || !l.ref) return res.status(400).send(`Incomplete charge line ${l.ref || ""}`);
-      if (l.vatSplit && !CFG.INPUT_VAT_ACC) return res.status(400).send("INPUT_VAT_ACC is not set on the server");
-    }
-
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      const conn = await pool().getConnection();
-      try {
-        await conn.beginTransaction();
-        const created = await generate(conn, { bankCode, user, vouchers, jvDays, rules });
-        await conn.commit();
-        conn.release();
-        return res.json({ ok: true, created });
-      } catch (e) {
-        await conn.rollback().catch(() => {});
-        conn.release();
-        if (e.code === "ER_DUP_ENTRY" && attempt < 3) continue;  // number taken by another user — retry
-        return res.status(e.status || 500).send(e.message);
-      }
-    }
+  // ---------- list screen (BankStList) — one row per statement upload ----------
+  //   ?from=&to=  statement period overlapping the range (batch date for an upload without one)
+  router.get("/bank-st-entry/list", async (req, res) => {
+    try {
+      const from = isoDate(req.query.from);
+      const to = isoDate(req.query.to);
+      const where = [];
+      const args = [];
+      if (from) { where.push("COALESCE(h.ST_TO, h.BATCH_DATE) >= ?"); args.push(from); }
+      if (to) { where.push("COALESCE(h.ST_FROM, h.BATCH_DATE) <= ?"); args.push(to); }
+      const [rows] = await pool().query(
+        `SELECT h.BATCH_NO, DATE_FORMAT(h.BATCH_DATE,'%Y-%m-%d') AS BATCH_DATE, h.BANK_CODE, a.AC_HEAD AS BANK_HEAD,
+                DATE_FORMAT(h.ST_FROM,'%Y-%m-%d') AS ST_FROM, DATE_FORMAT(h.ST_TO,'%Y-%m-%d') AS ST_TO, h.FILE_NAME,
+                h.LINE_COUNT, h.POSTED_COUNT, h.STATUS, h.VERSION,
+                IFNULL(s.RV_CNT,0) AS RV_CNT, IFNULL(s.PV_CNT,0) AS PV_CNT, IFNULL(s.JV_CNT,0) AS JV_CNT,
+                IFNULL(s.RV_AMT,0) AS RV_AMT, IFNULL(s.PV_AMT,0) AS PV_AMT, IFNULL(s.JV_AMT,0) AS JV_AMT,
+                h.CREATED_BY, DATE_FORMAT(h.CREATED_ON,'%d/%m/%Y %H:%i') AS CREATED_ON,
+                h.LAST_EDITED_BY, DATE_FORMAT(h.LAST_EDITED_ON,'%d/%m/%Y %H:%i') AS LAST_EDITED_ON,
+                h.APPROVED_BY, DATE_FORMAT(h.APPROVED_ON,'%d/%m/%Y %H:%i') AS APPROVED_ON
+           FROM bank_st_batch h
+           LEFT JOIN ac_list a ON a.AC_CODE = h.BANK_CODE
+           LEFT JOIN (SELECT BATCH_NO,
+                             COUNT(DISTINCT CASE WHEN LINE_TYPE = 'RV' THEN VCHR_NO END) AS RV_CNT,
+                             COUNT(DISTINCT CASE WHEN LINE_TYPE = 'PV' THEN VCHR_NO END) AS PV_CNT,
+                             COUNT(DISTINCT CASE WHEN LINE_TYPE = 'JV' THEN VCHR_NO END) AS JV_CNT,
+                             SUM(CASE WHEN LINE_TYPE = 'RV' AND VCHR_NO IS NOT NULL THEN CREDIT ELSE 0 END) AS RV_AMT,
+                             SUM(CASE WHEN LINE_TYPE = 'PV' AND VCHR_NO IS NOT NULL THEN DEBIT  ELSE 0 END) AS PV_AMT,
+                             SUM(CASE WHEN LINE_TYPE = 'JV' AND VCHR_NO IS NOT NULL THEN DEBIT  ELSE 0 END) AS JV_AMT
+                        FROM bank_st_batch_dtl GROUP BY BATCH_NO) s ON s.BATCH_NO = h.BATCH_NO
+          ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+          ORDER BY h.BATCH_DATE DESC, h.BATCH_NO DESC`, args);
+      res.json(rows.map(r => ({
+        ...r,
+        LINE_COUNT: Number(r.LINE_COUNT), POSTED_COUNT: Number(r.POSTED_COUNT), VERSION: Number(r.VERSION),
+        RV_CNT: Number(r.RV_CNT), PV_CNT: Number(r.PV_CNT), JV_CNT: Number(r.JV_CNT),
+        RV_AMT: r2(r.RV_AMT), PV_AMT: r2(r.PV_AMT), JV_AMT: r2(r.JV_AMT),
+      })));
+    } catch (e) { fail(res, e); }
   });
 
-  async function generate(conn, { bankCode, user, vouchers, jvDays, rules }) {
-    const [[per]] = await conn.query("SELECT START_DATE, END_DATE, Main_sr_no AS MSR FROM ac_period");
-    const ds = (d) => (d instanceof Date ? d.toISOString().slice(0, 10) : String(d).slice(0, 10));
-    const pFrom = ds(per.START_DATE), pTo = ds(per.END_DATE), msr = per.MSR;
-    const allDates = [...vouchers.map(v => v.date), ...jvDays.map(d => d.date)];
-    const bad = allDates.find(d => d < pFrom || d > pTo);
-    if (bad) throw Object.assign(new Error(`Date ${bad} is outside the accounting period ${pFrom} – ${pTo}`), { status: 400 });
+  // ---------- one batch (EDIT / VIEW) ----------
+  async function loadHdr(conn, batchNo, lock = false) {
+    const [h] = await conn.query(
+      `SELECT h.BATCH_NO, DATE_FORMAT(h.BATCH_DATE,'%Y-%m-%d') AS BATCH_DATE, h.BANK_CODE, h.FILE_NAME,
+              DATE_FORMAT(h.ST_FROM,'%Y-%m-%d') AS ST_FROM, DATE_FORMAT(h.ST_TO,'%Y-%m-%d') AS ST_TO,
+              h.OPENING_BAL, h.CLOSING_BAL, h.LINE_COUNT, h.POSTED_COUNT, h.STATUS, h.VERSION, h.REMARKS,
+              h.CREATED_BY, h.LAST_EDITED_BY, h.APPROVED_BY,
+              DATE_FORMAT(h.APPROVED_ON,'%d/%m/%Y %H:%i') AS APPROVED_ON
+         FROM bank_st_batch h WHERE h.BATCH_NO = ?${lock ? " FOR UPDATE" : ""}`, [batchNo]);
+    return h[0] || null;
+  }
+  async function loadLines(conn, batchNo) {
+    const [rows] = await conn.query(
+      `SELECT LINE_NO, DATE_FORMAT(TXN_DATE,'%Y-%m-%d') AS TXN_DATE, TXN_ID, CHQ_NO, REF_NO, DESCRIPTION, DEBIT, CREDIT,
+              LINE_TYPE, ACC_CODE, ACC_HEAD, VAT_SPLIT, DATE_FORMAT(VCHR_DATE,'%Y-%m-%d') AS VCHR_DATE, SETTLE_JSON,
+              FROM_RULE, SELECTED, TRAN_TYPE, VCHR_NO, POSTED_SIG
+         FROM bank_st_batch_dtl WHERE BATCH_NO = ? ORDER BY LINE_NO`, [batchNo]);
+    return rows.map(dtlToLine);
+  }
 
-    // duplicate check inside the transaction
-    const refs = [...vouchers.map(v => v.ref), ...jvDays.flatMap(d => d.lines.map(l => l.ref))].map(r => cut(r, CFG.REF_LEN));
-    const [dup] = await conn.query(
-      "SELECT REF_NO, TRAN_TYPE, VCHR_NO FROM tran_acc WHERE ACC_CODE = ? AND REF_NO IN (?) LIMIT 5", [bankCode, refs]);
-    if (dup.length)
-      throw Object.assign(new Error(`Already posted: ${dup.map(d => `${d.REF_NO} (${d.TRAN_TYPE}/${d.VCHR_NO})`).join(", ")}`), { status: 409 });
+  /**
+   * Vouchers that may not be changed or deleted from here: matched in Bank Reconciliation,
+   * settled against by another document, or with their on-account balance used. key → reason
+   */
+  async function lockedVouchers(conn, keys) {
+    const out = new Map();
+    if (!keys.length) return out;
+    const pairs = keys.map(k => k.split("|"));
+    const add = (rows, reason) => rows.forEach(r => {
+      const k = keyOf(r.TT, r.NO);
+      if (!out.has(k)) out.set(k, reason);
+    });
+    try {
+      const [rec] = await conn.query(
+        `SELECT DISTINCT TRAN_TYPE AS TT, VCHR_NO AS NO FROM ${CFG.RECO_TABLE} WHERE (TRAN_TYPE, VCHR_NO) IN (?)`, [pairs]);
+      add(rec, "matched in Bank Reconciliation");
+    } catch (e) {
+      if (e.code !== "ER_NO_SUCH_TABLE") throw e;
+    }
+    const [adj] = await conn.query(
+      "SELECT DISTINCT STLD_TYPE AS TT, STLD_DOC AS NO FROM adj_dtl WHERE (STLD_TYPE, STLD_DOC) IN (?)", [pairs]);
+    add(adj, "another document is settled against it");
+    const [roa] = await conn.query(
+      "SELECT DISTINCT DOC_TYPE AS TT, DOC_NO AS NO FROM rcp_on_acc WHERE (DOC_TYPE, DOC_NO) IN (?) AND IFNULL(STLD_AMT,0) > 0", [pairs]);
+    add(roa, "its on-account balance has been used");
+    return out;
+  }
 
-    // next numbers — MAX+1 from the vouchers header, PK catches a clash (caller retries)
+  /** dates of existing vouchers, key → yyyy-mm-dd */
+  async function voucherDates(conn, keys) {
+    const out = new Map();
+    if (!keys.length) return out;
+    const [rows] = await conn.query(
+      "SELECT TRAN_TYPE AS TT, VCHR_NO AS NO, DATE_FORMAT(DATTE,'%Y-%m-%d') AS D FROM vouchers WHERE (TRAN_TYPE, VCHR_NO) IN (?)",
+      [keys.map(k => k.split("|"))]);
+    rows.forEach(r => out.set(keyOf(r.TT, r.NO), r.D));
+    return out;
+  }
+
+  /** lines already posted OUTSIDE this batch (tran_acc REF_NO on the bank a/c), ref → "PV 0000004121 · 2026-05-25" */
+  async function postedElsewhere(conn, bankCode, refs, ownKeys) {
+    const out = new Map();
+    if (!refs.length) return out;
+    const [rows] = await conn.query(
+      `SELECT REF_NO, TRAN_TYPE, VCHR_NO, DATE_FORMAT(MIN(DATTE),'%Y-%m-%d') AS D FROM tran_acc
+        WHERE ACC_CODE = ? AND REF_NO IN (?) GROUP BY REF_NO, TRAN_TYPE, VCHR_NO`, [bankCode, refs]);
+    const label = Object.fromEntries(Object.entries(CFG.TT).map(([k, v]) => [v, k]));
+    rows.filter(r => !ownKeys.has(keyOf(r.TRAN_TYPE, r.VCHR_NO))).forEach(r =>
+      out.set(r.REF_NO, { text: `${label[r.TRAN_TYPE] || r.TRAN_TYPE} ${r.VCHR_NO}`, tranType: r.TRAN_TYPE, vchrNo: r.VCHR_NO, date: r.D }));
+    return out;
+  }
+
+  /** batch + lines as the screen needs them */
+  async function batchForScreen(conn, batchNo) {
+    const hdr = await loadHdr(conn, batchNo);
+    if (!hdr) return null;
+    const lines = await loadLines(conn, batchNo);
+    const ownKeys = new Set(lines.filter(l => l.vchrNo).map(l => keyOf(l.tranType, l.vchrNo)));
+    const [locked, dates, elsewhere, acc] = await Promise.all([
+      lockedVouchers(conn, [...ownKeys]),
+      voucherDates(conn, [...ownKeys]),
+      postedElsewhere(conn, hdr.BANK_CODE, lines.map(l => l.ref).filter(Boolean), ownKeys),
+      conn.query("SELECT AC_HEAD FROM ac_list WHERE AC_CODE = ?", [hdr.BANK_CODE]),
+    ]);
+    hdr.BANK_HEAD = acc[0][0]?.AC_HEAD || "";
+    hdr.OPENING_BAL = hdr.OPENING_BAL === null ? null : Number(hdr.OPENING_BAL);
+    hdr.CLOSING_BAL = hdr.CLOSING_BAL === null ? null : Number(hdr.CLOSING_BAL);
+    return {
+      hdr,
+      lines: lines.map(({ postedSig, ...l }) => {
+        const k = l.vchrNo ? keyOf(l.tranType, l.vchrNo) : null;
+        const ext = !l.vchrNo ? elsewhere.get(l.ref) : null;
+        return {
+          ...l,
+          postedDate: k ? dates.get(k) || null : null,
+          locked: k ? locked.get(k) || null : null,       // own voucher that can no longer change
+          postedElsewhere: ext ? ext.text : null,          // posted by another batch / screen
+          postedElsewhereDate: ext ? ext.date : null,
+        };
+      }),
+    };
+  }
+
+  router.get("/bank-st-entry/batch/:no", async (req, res) => {
+    try {
+      const out = await batchForScreen(pool(), req.params.no);
+      if (!out) return res.status(404).send(`Batch ${req.params.no} not found`);
+      res.json(out);
+    } catch (e) { fail(res, e); }
+  });
+
+  /**
+   * What Approve would post, compared with what is posted now.
+   *   vouchers[] : { kind, tt, no|null, date, lines[], sig, state: 'new' | 'changed' | 'same' }
+   *   removed[]  : existing vouchers of the batch that no line posts any more
+   * Numbers: a line keeps its voucher no. for the same tran type; a charge JV takes the stored no. of a
+   * JV of the same date first, then any stored JV no. its lines carry, else a new one.
+   */
+  function planPosting(lines, oldLines, oldDates) {
+    const oldByLine = new Map(oldLines.map(l => [l.lineNo, l]));
+    const old = new Map();
+    for (const l of oldLines) {
+      if (!l.vchrNo) continue;
+      const k = keyOf(l.tranType, l.vchrNo);
+      if (!old.has(k)) old.set(k, { key: k, tt: l.tranType, no: l.vchrNo, sig: l.postedSig, date: oldDates.get(k) || l.vchrDate, lineNos: [] });
+      old.get(k).lineNos.push(l.lineNo);
+    }
+    const claimed = new Set();
+    const claim = (tt, no) => {
+      const k = keyOf(tt, no);
+      if (!old.has(k) || claimed.has(k)) return null;
+      claimed.add(k);
+      return no;
+    };
+    const posting = lines.filter(isPosting);
+    const vouchers = [];
+
+    for (const l of posting.filter(x => x.type !== "JV")) {
+      const tt = CFG.TT[l.type];
+      const o = oldByLine.get(l.lineNo);
+      const no = o && o.tranType === tt && o.vchrNo ? claim(tt, o.vchrNo) : null;
+      vouchers.push({ kind: l.type, tt, no, date: l.vchrDate, lines: [l] });
+    }
+
+    const ttJ = CFG.TT.JV;
+    const byDate = new Map();
+    posting.filter(x => x.type === "JV").forEach(l => {
+      if (!byDate.has(l.vchrDate)) byDate.set(l.vchrDate, []);
+      byDate.get(l.vchrDate).push(l);
+    });
+    const jvs = [...byDate.keys()].sort().map(date => ({
+      kind: "JV", tt: ttJ, no: null, date, lines: byDate.get(date).sort((a, b) => a.lineNo - b.lineNo),
+    }));
+    const oldJvKeys = (g) => g.lines.map(l => oldByLine.get(l.lineNo))
+      .filter(o => o && o.tranType === ttJ && o.vchrNo).map(o => keyOf(ttJ, o.vchrNo));
+    for (const g of jvs) {                       // 1) the JV this batch already has for that date
+      const k = oldJvKeys(g).find(x => old.get(x).date === g.date && !claimed.has(x));
+      if (k) g.no = claim(ttJ, old.get(k).no);
+    }
+    for (const g of jvs) {                       // 2) the batch's JV of that date, even if its lines moved away
+      if (g.no) continue;
+      const o = [...old.values()].find(x => x.tt === ttJ && x.date === g.date && !claimed.has(x.key));
+      if (o) g.no = claim(ttJ, o.no);
+    }
+    for (const g of jvs) {                       // 3) any stored JV no. its lines carry (date changed)
+      if (g.no) continue;
+      const k = oldJvKeys(g).find(x => !claimed.has(x));
+      if (k) g.no = claim(ttJ, old.get(k).no);
+    }
+    vouchers.push(...jvs);
+
+    for (const v of vouchers) {
+      v.sig = voucherSig(v);
+      v.key = v.no ? keyOf(v.tt, v.no) : null;
+      v.state = !v.key ? "new" : old.get(v.key).sig === v.sig ? "same" : "changed";
+    }
+    const removed = [...old.values()].filter(o => !claimed.has(o.key));
+    return { vouchers, removed, old };
+  }
+
+  const describeKey = (k) => {
+    const [tt, no] = k.split("|");
+    const label = Object.fromEntries(Object.entries(CFG.TT).map(([a, b]) => [b, a]));
+    return `${label[tt] || tt} ${no}`;
+  };
+
+  /**
+   * Save (approve = false) or Save + post (approve = true) — one transaction.
+   * Returns { batchNo, version, status }.
+   */
+  async function saveBatch(conn, body, user, approve) {
+    const hdrIn = body.hdr || {};
+    const bankCode = cut(hdrIn.bankCode || body.bankCode, 20);
+    if (!bankCode) throw httpErr(400, "Select the bank account");
+    const linesIn = Array.isArray(body.lines) ? body.lines : [];
+    if (!linesIn.length) throw httpErr(400, "The statement has no lines");
+    const lines = linesIn.map(normLine);
+    const seen = new Set();
+    for (const l of lines) {
+      if (seen.has(l.lineNo)) throw httpErr(400, `Line ${l.lineNo} sent twice`);
+      seen.add(l.lineNo);
+      if (!l.txnDate) throw httpErr(400, `Line ${l.lineNo}: statement date missing`);
+    }
+
+    // ---- existing batch: lock it, check nobody changed it meanwhile ----
+    let batchNo = body.batchNo ? cut(body.batchNo, 15) : null;
+    let hdr = null;
+    if (batchNo) {
+      hdr = await loadHdr(conn, batchNo, true);
+      if (!hdr) throw httpErr(404, `Batch ${batchNo} not found — it may have been deleted by another user`);
+      const v = body.version;
+      if (v !== undefined && v !== null && Number(v) !== Number(hdr.VERSION))
+        throw httpErr(409, `Batch ${batchNo} was changed by ${hdr.LAST_EDITED_BY || "another user"} after you opened it — reopen it; nothing was saved`);
+      if (hdr.BANK_CODE !== bankCode) throw httpErr(400, `Batch ${batchNo} is for bank ${hdr.BANK_CODE} — the bank cannot be changed`);
+    }
+    const oldLines = batchNo ? await loadLines(conn, batchNo) : [];
+    const oldDates = await voucherDates(conn, [...new Set(oldLines.filter(l => l.vchrNo).map(l => keyOf(l.tranType, l.vchrNo)))]);
+    const plan = planPosting(lines, oldLines, oldDates);
+    const touched = [...plan.vouchers.filter(v => v.state === "changed").map(v => v.key), ...plan.removed.map(o => o.key)];
+
+    // ---- vouchers that can no longer change ----
+    const locked = await lockedVouchers(conn, touched);
+    if (locked.size) {
+      const list = [...locked].map(([k, why]) => `${describeKey(k)} (${why})`).join(", ");
+      throw httpErr(409, `These vouchers cannot be changed from here: ${list}. Undo that first, or put the lines back as they were; nothing was saved.`);
+    }
+
+    // ---- Approve: checks before posting ----
+    if (approve) {
+      const [[per]] = await conn.query("SELECT START_DATE, END_DATE, Main_sr_no AS MSR FROM ac_period");
+      const ds = (d) => (d instanceof Date ? `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}` : String(d).slice(0, 10));
+      const pFrom = ds(per.START_DATE), pTo = ds(per.END_DATE);
+      const outside = (d) => !d || d < pFrom || d > pTo;
+      for (const v of plan.vouchers.filter(x => x.state !== "same"))
+        if (outside(v.date)) throw httpErr(400, `${v.kind} dated ${v.date || "?"} (line ${v.lines[0].lineNo}) is outside the accounting period ${pFrom} – ${pTo}`);
+      for (const k of touched) {
+        const d = oldDates.get(k);
+        if (d && outside(d)) throw httpErr(400, `${describeKey(k)} is dated ${d}, outside the accounting period — it cannot be changed or deleted`);
+      }
+      for (const l of lines.filter(x => x.sel && POSTABLE.includes(x.type) && !isPosting(x)))
+        throw httpErr(400, `Line ${l.lineNo} (${l.ref}): ${!l.accCode ? "select the account" : "amount does not suit the entry type"}`);
+      for (const v of plan.vouchers) for (const l of v.lines) {
+        const st = l.settle.reduce((s, x) => s + Number(x.amt || 0), 0);
+        if (st - lineAmt(l) > 0.005) throw httpErr(400, `Line ${l.lineNo} (${l.ref}): settlement is more than the amount`);
+        if (l.vat && !CFG.INPUT_VAT_ACC) throw httpErr(400, "INPUT_VAT_ACC is not set on the server");
+      }
+      if (!plan.vouchers.length && !plan.removed.length) throw httpErr(400, "Nothing to post — tick the lines and select their accounts");
+
+      // posted by another batch / screen meanwhile?
+      const newRefs = plan.vouchers.filter(v => v.state !== "same").flatMap(v => v.lines.map(l => l.ref));
+      const ownKeys = new Set(plan.old.keys());
+      const dup = await postedElsewhere(conn, bankCode, newRefs, ownKeys);
+      if (dup.size)
+        throw httpErr(409, `Already posted: ${[...dup].slice(0, 5).map(([ref, x]) => `${ref} (${x.text})`).join(", ")}`);
+
+      await postVouchers(conn, { bankCode, user, plan, msr: per.MSR });
+    }
+
+    // ---- what each line holds after this save ----
+    const postedOf = new Map();               // lineNo → { tranType, vchrNo, postedSig }
+    if (approve) {
+      for (const v of plan.vouchers) for (const l of v.lines) postedOf.set(l.lineNo, { tranType: v.tt, vchrNo: v.no, postedSig: v.sig });
+    } else {
+      for (const l of oldLines) if (l.vchrNo) postedOf.set(l.lineNo, { tranType: l.tranType, vchrNo: l.vchrNo, postedSig: l.postedSig });
+    }
+    // a line of an old voucher that is no longer sent keeps the voucher (only possible from an old screen)
+    if (!approve) for (const l of oldLines) if (l.vchrNo && !seen.has(l.lineNo)) lines.push({ ...l });
+
+    const pending = plan.vouchers.some(v => v.state !== "same") || plan.removed.length > 0;
+    const status = approve ? "A" : hdr && hdr.STATUS === "A" && !pending ? "A" : "D";
+    const postedCount = lines.filter(l => postedOf.get(l.lineNo)?.vchrNo).length;
+
+    // ---- header ----
+    const vals = {
+      FILE_NAME: cut(hdrIn.fileName, 200) || (hdr && hdr.FILE_NAME) || null,
+      ST_FROM: isoDate(hdrIn.stFrom) || (hdr && hdr.ST_FROM) || null,
+      ST_TO: isoDate(hdrIn.stTo) || (hdr && hdr.ST_TO) || null,
+      OPENING_BAL: hdrIn.opening === undefined || hdrIn.opening === null ? (hdr ? hdr.OPENING_BAL : null) : r2(hdrIn.opening),
+      CLOSING_BAL: hdrIn.closing === undefined || hdrIn.closing === null ? (hdr ? hdr.CLOSING_BAL : null) : r2(hdrIn.closing),
+      REMARKS: hdrIn.remarks !== undefined ? cut(hdrIn.remarks, 200) || null : hdr ? hdr.REMARKS : null,
+    };
+    let version;
+    if (!hdr) {
+      const [[t]] = await conn.query("SELECT DATE_FORMAT(CURDATE(),'%Y-%m-%d') AS D");
+      const pre = `${CFG.BATCH_PREFIX}-${t.D.slice(0, 4)}-`;
+      const [[m]] = await conn.query(
+        "SELECT IFNULL(MAX(CAST(SUBSTRING(BATCH_NO, ?) AS UNSIGNED)),0) + 1 AS N FROM bank_st_batch WHERE BATCH_NO LIKE ?",
+        [pre.length + 1, `${pre}%`]);
+      batchNo = `${pre}${String(m.N).padStart(4, "0")}`;
+      version = 1;
+      await conn.execute(
+        `INSERT INTO bank_st_batch (BATCH_NO, BATCH_DATE, BANK_CODE, FILE_NAME, ST_FROM, ST_TO, OPENING_BAL, CLOSING_BAL,
+                                    LINE_COUNT, POSTED_COUNT, STATUS, VERSION, REMARKS, CREATED_BY, CREATED_ON, APPROVED_BY, APPROVED_ON)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,NOW(),?,${approve ? "NOW()" : "NULL"})`,
+        [batchNo, t.D, bankCode, vals.FILE_NAME, vals.ST_FROM, vals.ST_TO, vals.OPENING_BAL, vals.CLOSING_BAL,
+         lines.length, postedCount, status, version, vals.REMARKS, user, approve ? user : null]);
+    } else {
+      version = Number(hdr.VERSION) + 1;
+      await conn.execute(
+        `UPDATE bank_st_batch SET FILE_NAME = ?, ST_FROM = ?, ST_TO = ?, OPENING_BAL = ?, CLOSING_BAL = ?, LINE_COUNT = ?,
+                POSTED_COUNT = ?, STATUS = ?, VERSION = ?, REMARKS = ?, LAST_EDITED_BY = ?, LAST_EDITED_ON = NOW()
+                ${approve ? ", APPROVED_BY = ?, APPROVED_ON = NOW()" : ""}
+          WHERE BATCH_NO = ?`,
+        [vals.FILE_NAME, vals.ST_FROM, vals.ST_TO, vals.OPENING_BAL, vals.CLOSING_BAL, lines.length, postedCount, status,
+         version, vals.REMARKS, user, ...(approve ? [user] : []), batchNo]);
+    }
+
+    // ---- lines (replaced; voucher nos. come from the server, never from the screen) ----
+    await conn.execute("DELETE FROM bank_st_batch_dtl WHERE BATCH_NO = ?", [batchNo]);
+    const rows = lines.sort((a, b) => a.lineNo - b.lineNo).map(l => {
+      const p = postedOf.get(l.lineNo) || {};
+      return [batchNo, l.lineNo, l.txnDate, l.txnId, l.chqNo, l.ref, l.desc, l.debit, l.credit, l.type, l.accCode, l.accHead,
+        l.vat ? "Y" : "N", l.vchrDate, JSON.stringify(l.settle || []), l.fromRule, l.sel ? "Y" : "N",
+        p.tranType || null, p.vchrNo || null, p.postedSig || null];
+    });
+    for (let i = 0; i < rows.length; i += 200) {
+      const part = rows.slice(i, i + 200);
+      await conn.query(
+        `INSERT INTO bank_st_batch_dtl (BATCH_NO, LINE_NO, TXN_DATE, TXN_ID, CHQ_NO, REF_NO, DESCRIPTION, DEBIT, CREDIT, LINE_TYPE,
+                                        ACC_CODE, ACC_HEAD, VAT_SPLIT, VCHR_DATE, SETTLE_JSON, FROM_RULE, SELECTED, TRAN_TYPE, VCHR_NO, POSTED_SIG)
+         VALUES ?`, [part]);
+    }
+
+    // ---- learn account rules (Approve only) ----
+    if (approve) {
+      for (const r of body.rules || []) {
+        if (!r.ruleKey || !r.accCode) continue;
+        await conn.execute(
+          `INSERT INTO bank_st_rule (BANK_CODE, KEY_TYPE, RULE_KEY, NEED_WORD, ENTRY_TYPE, ACC_CODE, ACC_HEAD, VAT_SPLIT, CREATED_BY, CREATED_ON)
+           VALUES (?,?,?,?,?,?,?,?,?,NOW())
+           ON DUPLICATE KEY UPDATE ACC_CODE=VALUES(ACC_CODE), ACC_HEAD=VALUES(ACC_HEAD),
+             VAT_SPLIT=VALUES(VAT_SPLIT), USE_COUNT=USE_COUNT+1, LAST_EDITED_BY=VALUES(CREATED_BY), LAST_EDITED_ON=NOW()`,
+          [bankCode, r.keyType, cut(r.ruleKey, 60), cut(r.needWord || "", 20), r.entryType, r.accCode, cut(r.accHead, 100), r.vatSplit ? "Y" : "N", user]);
+      }
+    }
+    const summary = {
+      created: plan.vouchers.filter(v => v.state === "new").length,
+      changed: plan.vouchers.filter(v => v.state === "changed").length,
+      unchanged: plan.vouchers.filter(v => v.state === "same").length,
+      deleted: plan.removed.length,
+    };
+    return { batchNo, version, status, summary };
+  }
+
+  /** writes the vouchers of a plan: new ones numbered, changed ones rebuilt under their number, removed ones deleted */
+  async function postVouchers(conn, { bankCode, user, plan, msr }) {
+    const vmap = await getVoucherMap(conn);
+    const fit = (k, v) => (typeof v === "string" && vmap[k] && vmap[k].len ? cut(v, vmap[k].len) : v);
+
     const nextNo = {};
     const seriesOf = (tt) => (tt === CFG.TT.JV ? CFG.JV_SERIES : [tt]);
     const take = async (tt) => {
@@ -179,80 +661,185 @@ module.exports = function (connection) {
       return String(nextNo[tt]).padStart(CFG.VCHR_LEN, "0");
     };
 
+    const clearLines = async (tt, no) => {
+      await conn.execute("DELETE FROM tran_acc WHERE TRAN_TYPE = ? AND VCHR_NO = ?", [tt, no]);
+      await conn.execute("DELETE FROM adj_dtl WHERE SOURCE_TYPE = ? AND SOURCE_DOC = ?", [tt, no]);
+      await conn.execute("DELETE FROM rcp_on_acc WHERE DOC_TYPE = ? AND DOC_NO = ?", [tt, no]);
+    };
     const insVoucher = (tt, no, date, narr, ref) => {
-      const vals = { TRAN_TYPE: tt, VCHR_NO: no, VCHR_DATE: date, NARRATION: cut(narr, CFG.NARR_LEN), REF_NO: cut(ref, CFG.REF_LEN), CREATED_BY: user, CREATED_ON: new Date() };
+      const vals = { TRAN_TYPE: tt, VCHR_NO: no, DATE: date, NARRATION: narr, REF_NO: ref, MAIN_SR_NO: msr, CREATED_BY: user, CREATED_ON: new Date() };
+      const keys = Object.keys(vals).filter(k => vmap[k]);
       return conn.execute(
-        `INSERT INTO vouchers (${VOUCHER_COLS.join(",")}) VALUES (${VOUCHER_COLS.map(() => "?").join(",")})`,
-        VOUCHER_COLS.map(c => vals[c]));
+        `INSERT INTO vouchers (${keys.map(k => vmap[k].col).join(",")}) VALUES (${keys.map(() => "?").join(",")})`,
+        keys.map(k => fit(k, vals[k])));
+    };
+    const updVoucher = (tt, no, date, narr, ref) => {
+      const vals = { DATE: date, NARRATION: narr, REF_NO: ref, LAST_EDITED_BY: user, LAST_EDITED_ON: new Date() };
+      const keys = Object.keys(vals).filter(k => vmap[k]);
+      return conn.execute(
+        `UPDATE vouchers SET ${keys.map(k => `${vmap[k].col} = ?`).join(", ")} WHERE ${vmap.TRAN_TYPE.col} = ? AND ${vmap.VCHR_NO.col} = ?`,
+        [...keys.map(k => fit(k, vals[k])), tt, no]);
     };
     const insTran = (tt, no, date, sr, acc, amt, dbcr, n1, ref) => conn.execute(
       `INSERT INTO tran_acc (TRAN_TYPE, VCHR_NO, DATTE, SR_NO, ACC_CODE, AMOUNT, DB_CR, NARRATION1, NARRATION2, REF_NO, MAIN_SR_NO)
        VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
       [tt, no, date, sr, acc, r2(amt), dbcr, cut(n1, CFG.NARR_LEN), cut(`Bank St. ${ref}`, CFG.NARR_LEN), cut(ref, CFG.REF_LEN), msr]);
 
-    const created = [];
+    // vouchers no line posts any more
+    for (const o of plan.removed) {
+      await clearLines(o.tt, o.no);
+      await conn.execute(`DELETE FROM vouchers WHERE ${vmap.TRAN_TYPE.col} = ? AND ${vmap.VCHR_NO.col} = ?`, [o.tt, o.no]);
+    }
 
-    // RV / PV — one voucher per statement line
-    for (const v of vouchers) {
-      const tt = CFG.TT[v.kind];
-      const no = await take(tt);
-      const amt = r2(v.amount);
-      await insVoucher(tt, no, v.date, v.desc, v.ref);
-      if (v.kind === "RV") {
-        await insTran(tt, no, v.date, 1, bankCode, amt, "D", v.desc, v.ref);
-        await insTran(tt, no, v.date, 2, v.accCode, amt, "C", v.desc, v.ref);
+    for (const v of plan.vouchers) {
+      if (v.state === "same") continue;
+      const narr = v.kind === "JV" ? `Bank charges ${v.date}` : v.lines[0].desc;
+      const ref = v.lines.map(l => l.ref).join(",");
+      if (v.state === "new") {
+        v.no = await take(v.tt);
+        v.key = keyOf(v.tt, v.no);
+        await insVoucher(v.tt, v.no, v.date, narr, ref);
       } else {
-        await insTran(tt, no, v.date, 1, v.accCode, amt, "D", v.desc, v.ref);
-        await insTran(tt, no, v.date, 2, bankCode, amt, "C", v.desc, v.ref);
+        await clearLines(v.tt, v.no);
+        await updVoucher(v.tt, v.no, v.date, narr, ref);
+      }
+
+      if (v.kind === "JV") {
+        // one JV per day; each charge its own Dr (and VAT) line and its own Cr bank line
+        let sr = 0;
+        for (const l of v.lines) {
+          const amt = lineAmt(l);
+          const base = l.vat ? r2(amt / 1.05) : amt;
+          const vat = r2(amt - base);
+          await insTran(v.tt, v.no, v.date, ++sr, l.accCode, base, "D", l.desc, l.ref);
+          if (vat > 0) await insTran(v.tt, v.no, v.date, ++sr, CFG.INPUT_VAT_ACC, vat, "D", `VAT on ${l.desc}`, l.ref);
+          await insTran(v.tt, v.no, v.date, ++sr, bankCode, amt, "C", l.desc, l.ref);
+        }
+        continue;
+      }
+
+      // RV / PV — one voucher per statement line
+      const l = v.lines[0];
+      const amt = lineAmt(l);
+      if (v.kind === "RV") {
+        await insTran(v.tt, v.no, v.date, 1, bankCode, amt, "D", l.desc, l.ref);
+        await insTran(v.tt, v.no, v.date, 2, l.accCode, amt, "C", l.desc, l.ref);
+      } else {
+        await insTran(v.tt, v.no, v.date, 1, l.accCode, amt, "D", l.desc, l.ref);
+        await insTran(v.tt, v.no, v.date, 2, bankCode, amt, "C", l.desc, l.ref);
       }
       let settled = 0;
-      for (const s of v.settle || []) {
+      for (const s of l.settle || []) {
         const a = r2(s.amt);
         if (a <= 0) continue;
         await conn.execute(
           `INSERT INTO adj_dtl (SOURCE_DOC, SOURCE_TYPE, SOURCE_DATE, ACC_CODE, STLD_DOC, STLD_TYPE, STLD_AMT, STLD_DBCR, STLD_DATE, MAIN_SR_NO, REF_NO)
            VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-          [no, tt, v.date, v.accCode, s.vchrNo, s.tranType, a, v.kind === "RV" ? "C" : "D", v.date, msr, cut(v.ref, CFG.REF_LEN)]);
+          [v.no, v.tt, v.date, l.accCode, s.vchrNo, s.tranType, a, v.kind === "RV" ? "C" : "D", v.date, msr, cut(l.ref, CFG.REF_LEN)]);
         settled += a;
       }
       const left = r2(amt - settled);
-      if (v.kind === "RV" && isCustomer(v.accCode) && left > 0.005) {
+      if (v.kind === "RV" && isCustomer(l.accCode) && left > 0.005) {
         await conn.execute(
           `INSERT INTO rcp_on_acc (DOC_NO, DOC_TYPE, DOC_DATE, CUST_CODE, AMOUNT, DB_CR, STLD_AMT, STLD_TYPE, MAIN_SR_NO)
-           VALUES (?,?,?,?,?,?,?,?,?)`, [no, tt, v.date, v.accCode, left, "C", 0, null, msr]);
-      }
-      created.push({ ref: v.ref, tranType: tt, vchrNo: no });
-    }
-
-    // Bank charges — one JV per day; each charge its own Dr (and VAT) line and its own Cr bank line
-    for (const d of jvDays) {
-      const tt = CFG.TT.JV;
-      const no = await take(tt);
-      await insVoucher(tt, no, d.date, `Bank charges ${d.date}`, d.lines.map(l => l.ref).join(","));
-      let sr = 0;
-      for (const l of d.lines) {
-        const amt = r2(l.amount);
-        const base = l.vatSplit ? r2(amt / 1.05) : amt;
-        const vat = r2(amt - base);
-        await insTran(tt, no, d.date, ++sr, l.accCode, base, "D", l.desc, l.ref);
-        if (vat > 0) await insTran(tt, no, d.date, ++sr, CFG.INPUT_VAT_ACC, vat, "D", `VAT on ${l.desc}`, l.ref);
-        await insTran(tt, no, d.date, ++sr, bankCode, amt, "C", l.desc, l.ref);
-        created.push({ ref: l.ref, tranType: tt, vchrNo: no });
+           VALUES (?,?,?,?,?,?,?,?,?)`, [v.no, v.tt, v.date, l.accCode, left, "C", 0, null, msr]);
       }
     }
-
-    // learn rules
-    for (const r of rules) {
-      if (!r.ruleKey || !r.accCode) continue;
-      await conn.execute(
-        `INSERT INTO bank_st_rule (BANK_CODE, KEY_TYPE, RULE_KEY, NEED_WORD, ENTRY_TYPE, ACC_CODE, ACC_HEAD, VAT_SPLIT, CREATED_BY, CREATED_ON)
-         VALUES (?,?,?,?,?,?,?,?,?,NOW())
-         ON DUPLICATE KEY UPDATE ACC_CODE=VALUES(ACC_CODE), ACC_HEAD=VALUES(ACC_HEAD),
-           VAT_SPLIT=VALUES(VAT_SPLIT), USE_COUNT=USE_COUNT+1, LAST_EDITED_BY=VALUES(CREATED_BY), LAST_EDITED_ON=NOW()`,
-        [bankCode, r.keyType, cut(r.ruleKey, 60), cut(r.needWord || "", 20), r.entryType, r.accCode, cut(r.accHead, 100), r.vatSplit ? "Y" : "N", user]);
-    }
-    return created;
+    // (the voucher no. is not part of the signature, so the signatures taken before numbering stay valid)
   }
 
+  router.post("/bank-st-entry/batch/save", async (req, res) => {
+    try {
+      const out = await inTx((conn) => saveBatch(conn, req.body || {}, userOf(req), false));
+      const screen = await batchForScreen(pool(), out.batchNo);
+      res.json({ ok: true, ...out, ...screen });
+    } catch (e) { fail(res, e); }
+  });
+
+  router.post("/bank-st-entry/batch/approve", async (req, res) => {
+    try {
+      const out = await inTx((conn) => saveBatch(conn, req.body || {}, userOf(req), true));
+      const screen = await batchForScreen(pool(), out.batchNo);
+      res.json({ ok: true, ...out, ...screen });
+    } catch (e) { fail(res, e); }
+  });
+
+  /** batch locked for change, checked against the version the screen loaded */
+  async function lockBatch(conn, batchNo, version, verb) {
+    const hdr = await loadHdr(conn, batchNo, true);
+    if (!hdr) throw httpErr(404, `Batch ${batchNo} not found — it may have been deleted by another user`);
+    if (version !== undefined && version !== null && version !== "" && Number(version) !== Number(hdr.VERSION))
+      throw httpErr(409, `Batch ${batchNo} was changed by ${hdr.LAST_EDITED_BY || "another user"} — refresh the list; nothing was ${verb}`);
+    return hdr;
+  }
+
+  /** deletes every voucher the batch generated (Revoke / Delete); refused for locked or closed-period vouchers */
+  async function unpostBatch(conn, hdr, lines, user, what) {
+    const keys = [...new Set(lines.filter(l => l.vchrNo).map(l => keyOf(l.tranType, l.vchrNo)))];
+    if (!keys.length) return 0;
+    const locked = await lockedVouchers(conn, keys);
+    if (locked.size)
+      throw httpErr(409, `${what} refused: ${[...locked].map(([k, why]) => `${describeKey(k)} (${why})`).join(", ")}`);
+    const [[per]] = await conn.query("SELECT DATE_FORMAT(START_DATE,'%Y-%m-%d') AS F, DATE_FORMAT(END_DATE,'%Y-%m-%d') AS T FROM ac_period");
+    const dates = await voucherDates(conn, keys);
+    const out = keys.find(k => dates.get(k) && (dates.get(k) < per.F || dates.get(k) > per.T));
+    if (out) throw httpErr(400, `${what} refused: ${describeKey(out)} is dated ${dates.get(out)}, outside the accounting period`);
+    const removed = keys.map(k => { const [tt, no] = k.split("|"); return { key: k, tt, no }; });
+    await postVouchers(conn, { bankCode: hdr.BANK_CODE, user, plan: { vouchers: [], removed }, msr: null });
+    return keys.length;
+  }
+
+  // ---------- Approve from the list: posts the batch as it was saved ----------
+  router.post("/bank-st-entry/batch/:no/approve", async (req, res) => {
+    const batchNo = req.params.no;
+    try {
+      const out = await inTx(async (conn) => {
+        const hdr = await lockBatch(conn, batchNo, req.body && req.body.version, "approved");
+        const lines = await loadLines(conn, batchNo);
+        return saveBatch(conn, { batchNo, version: hdr.VERSION, hdr: { bankCode: hdr.BANK_CODE }, lines }, userOf(req), true);
+      });
+      res.json({ ok: true, ...out });
+    } catch (e) { fail(res, e); }
+  });
+
+  // ---------- Revoke: deletes the batch's vouchers, batch back to Saved ----------
+  //   The voucher numbers are released (the lines keep their accounts, dates and ticks);
+  //   Approve again posts them under new numbers.
+  router.post("/bank-st-entry/batch/:no/revoke", async (req, res) => {
+    const batchNo = req.params.no;
+    const user = userOf(req);
+    try {
+      const out = await inTx(async (conn) => {
+        const hdr = await lockBatch(conn, batchNo, req.body && req.body.version, "revoked");
+        const lines = await loadLines(conn, batchNo);
+        if (!lines.some(l => l.vchrNo)) throw httpErr(409, `Batch ${batchNo} has no vouchers to revoke`);
+        const n = await unpostBatch(conn, hdr, lines, user, "Revoke");
+        await conn.execute("UPDATE bank_st_batch_dtl SET TRAN_TYPE = NULL, VCHR_NO = NULL, POSTED_SIG = NULL WHERE BATCH_NO = ?", [batchNo]);
+        await conn.execute(
+          `UPDATE bank_st_batch SET STATUS = 'D', POSTED_COUNT = 0, VERSION = VERSION + 1, APPROVED_BY = NULL, APPROVED_ON = NULL,
+                  LAST_EDITED_BY = ?, LAST_EDITED_ON = NOW() WHERE BATCH_NO = ?`, [user, batchNo]);
+        return { vouchersDeleted: n };
+      });
+      res.json({ ok: true, batchNo, ...out });
+    } catch (e) { fail(res, e); }
+  });
+
+  // ---------- delete a batch and the vouchers it generated ----------
+  router.delete("/bank-st-entry/batch/:no", async (req, res) => {
+    const batchNo = req.params.no;
+    try {
+      const out = await inTx(async (conn) => {
+        const hdr = await lockBatch(conn, batchNo, req.query.version, "deleted");
+        const lines = await loadLines(conn, batchNo);
+        const n = await unpostBatch(conn, hdr, lines, userOf(req), "Delete");
+        await conn.execute("DELETE FROM bank_st_batch_dtl WHERE BATCH_NO = ?", [batchNo]);
+        await conn.execute("DELETE FROM bank_st_batch WHERE BATCH_NO = ?", [batchNo]);
+        return { vouchersDeleted: n };
+      });
+      res.json({ ok: true, batchNo, ...out });
+    } catch (e) { fail(res, e); }
+  });
+
+  router.planPosting = planPosting; // exposed for tests
   return router;
 };

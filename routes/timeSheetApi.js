@@ -146,6 +146,19 @@
 // 08-Nov-2026: payroll month close (payrollPeriod.js) — a month whose payroll is closed refuses Save,
 //   Time approval, revoke to Draft, delete and card images; a month whose job allocation is closed
 //   refuses Job approval, revoke of the Job approval and Job No changes (423).
+// 08-Dec-2026: multi-user — a sheet opened by two users can no longer be overwritten unseen.
+//   time_sheet_hdr.VERSION goes up by 1 on every Save / Time approval / Job approval / revoke.
+//   /tsht/sheet returns it; the screen sends it back:
+//     /tsht/save           { version, status }  EDIT: refused (409) if VERSION or STATUS changed since
+//                                               the screen loaded / last saved the sheet
+//     /tsht/time-approve   { version }          refused (409) if the sheet changed after the screen's Save
+//     /tsht/revoke         { fromStatus }       refused (409) if someone else already stepped it back
+//   Every reply that changes the sheet returns the new `version`. A request without version / status
+//   (older screen build) skips the check, as before.
+//   Two users adding the same employee + month together: the second gets 409 (duplicate key or deadlock).
+//   DB:
+//     ALTER TABLE time_sheet_hdr ADD COLUMN VERSION INT NOT NULL DEFAULT 0;
+//     (TSHT_NO must be the PRIMARY KEY of time_sheet_hdr — SHOW CREATE TABLE time_sheet_hdr)
 // =====================================================================
 const express = require('express');
 const { loadLeaveDays } = require('./tsLeaveDays');
@@ -218,6 +231,16 @@ const SNAP_COLS = ['BASIC_SAL', 'HOURLY_RATE', 'DAYS_IN_MONTH', 'DAY_RATE', 'RAT
 /** Salary JV posted for this sheet? (tran_acc tran type 15, Narration 2 = TSHT_NO). Adjust to your schema. */
 const JV_POSTED_SQL = 'SELECT 1 FROM tran_acc WHERE TRAN_TYPE = 15 AND NARRATION2 = ? LIMIT 1';
 const srcFlag = (v) => (v === 'U' ? 'U' : 'M');
+const STATUS_TEXT = { D: 'Draft', T: 'Time approved', A: 'Job approved' };
+/** version sent by the screen: a whole number, or null when not sent (older build → no check) */
+const sentVersion = (v) => (v === null || v === undefined || v === '' || !Number.isInteger(Number(v)) ? null : Number(v));
+/** concurrent insert / lock clash between two users → a readable 409 */
+const clashErr = (e, no) => {
+  if (e && e.code === 'ER_DUP_ENTRY') return Object.assign(new Error(`Time sheet ${no || ''} was just saved by another user — open it in EDIT`.replace('  ', ' ')), { status: 409 });
+  if (e && (e.code === 'ER_LOCK_DEADLOCK' || e.code === 'ER_LOCK_WAIT_TIMEOUT'))
+    return Object.assign(new Error('Another user is saving this time sheet at the same moment — reopen it and try again'), { status: 409 });
+  return e;
+};
 const num = (v, dec) => (v === null || v === undefined || v === '' || isNaN(Number(v)) ? null : Math.round(Number(v) * 10 ** dec) / 10 ** dec);
 /** minutes -> "H:MM" (hours not limited to 24), e.g. 10590 -> "176:30" */
 const totHrsMin = (mins) => `${Math.floor((Number(mins) || 0) / 60)}:${String((Number(mins) || 0) % 60).padStart(2, '0')}`;
@@ -943,8 +966,8 @@ module.exports = function timeSheetApi(connection) {
     try {
       const no = req.params.no;
       const [h] = await db.query(
-        `SELECT TSHT_NO, DATE_FORMAT(TSHT_DATE, '%Y-%m-%d') AS TSHT_DATE, EMP_CODE, REMARKS, STATUS,
-                CREATED_BY, EDITED_BY, TIME_APPR_BY, APPROVED_BY, SAL_SCHEME,
+        `SELECT TSHT_NO, DATE_FORMAT(TSHT_DATE, '%Y-%m-%d') AS TSHT_DATE, EMP_CODE, REMARKS, STATUS, VERSION,
+                CREATED_BY, EDITED_BY, DATE_FORMAT(EDITED_DT, '%d/%m/%Y %H:%i') AS EDITED_DT, TIME_APPR_BY, APPROVED_BY, SAL_SCHEME,
                 BASIC_SAL, HOURLY_RATE, DAYS_IN_MONTH, DAY_RATE, DATE_FORMAT(RATE_EFF_DATE, '%Y-%m-%d') AS RATE_EFF_DATE
            FROM time_sheet_hdr WHERE TSHT_NO = ?`,
         [no],
@@ -997,7 +1020,7 @@ module.exports = function timeSheetApi(connection) {
   // ---------- stored rows of one sheet, recalculated ----------
   async function loadStoredSheet(no, conn = db, lock = false) {
     const [h] = await conn.query(
-      `SELECT DATE_FORMAT(TSHT_DATE, "%Y-%m-%d") AS TSHT_DATE, EMP_CODE, STATUS, SAL_SCHEME FROM time_sheet_hdr WHERE TSHT_NO = ?${lock ? ' FOR UPDATE' : ''}`,
+      `SELECT DATE_FORMAT(TSHT_DATE, "%Y-%m-%d") AS TSHT_DATE, EMP_CODE, STATUS, SAL_SCHEME, VERSION, EDITED_BY FROM time_sheet_hdr WHERE TSHT_NO = ?${lock ? ' FOR UPDATE' : ''}`,
       [no],
     );
     if (!h.length) throw httpErr(404, `Time sheet ${no} not found`);
@@ -1035,10 +1058,20 @@ module.exports = function timeSheetApi(connection) {
       conn = await db.getConnection();
       await conn.beginTransaction();
 
-      const [ex] = await conn.query('SELECT STATUS FROM time_sheet_hdr WHERE TSHT_NO = ? FOR UPDATE', [no]);
-      if (mode === 'ADD' && ex.length) throw httpErr(409, `Time sheet ${no} already exists — open it in EDIT`);
-      if (mode !== 'ADD' && !ex.length) throw httpErr(404, `Time sheet ${no} not found`);
+      const [ex] = await conn.query('SELECT STATUS, VERSION, EDITED_BY, CREATED_BY FROM time_sheet_hdr WHERE TSHT_NO = ? FOR UPDATE', [no]);
+      if (mode === 'ADD' && ex.length) throw httpErr(409, `Time sheet ${no} already exists (entered by ${ex[0].CREATED_BY || 'another user'}) — open it in EDIT`);
+      if (mode !== 'ADD' && !ex.length) throw httpErr(404, `Time sheet ${no} not found — it may have been deleted by another user`);
       const status = ex.length ? ex[0].STATUS : 'D';
+      // multi-user: the sheet must still be as this screen last saw it
+      if (mode !== 'ADD') {
+        const wantStatus = req.body.status ? String(req.body.status) : null;
+        if (wantStatus && wantStatus !== status)
+          throw httpErr(409, `Time sheet ${no} is now ${STATUS_TEXT[status] || status} (changed by another user) — reopen it; nothing was saved`);
+        const wantVersion = sentVersion(req.body.version);
+        if (wantVersion !== null && wantVersion !== Number(ex[0].VERSION || 0))
+          throw httpErr(409, `Time sheet ${no} was changed by ${ex[0].EDITED_BY || 'another user'} after you opened it — reopen it to see the latest; nothing was saved`);
+      }
+      const newVersion = ex.length ? Number(ex[0].VERSION || 0) + 1 : 1;
       if (status === 'A') throw httpErr(423, `Time sheet ${no} is job-approved and locked`);
       if (status === 'T') await assertJobAllocOpen(runOn(conn), month.first, 'Changing Job No');
       else await assertPayrollOpen(runOn(conn), month.first, 'Saving this time sheet');
@@ -1059,10 +1092,10 @@ module.exports = function timeSheetApi(connection) {
             jobNo, no, Number(r.dayNo), Number(r.seqNo) || 1,
           ]);
         }
-        await conn.execute('UPDATE time_sheet_hdr SET EDITED_BY = ?, EDITED_DT = NOW() WHERE TSHT_NO = ?', [user, no]);
+        await conn.execute('UPDATE time_sheet_hdr SET EDITED_BY = ?, EDITED_DT = NOW(), VERSION = ? WHERE TSHT_NO = ?', [user, newVersion, no]);
         const { calc } = await loadStoredSheet(no, conn);
         await conn.commit();
-        return res.json({ ok: true, tshtNo: no, status: 'T', rows: calc.rows });
+        return res.json({ ok: true, tshtNo: no, status: 'T', rows: calc.rows, version: newVersion });
       }
 
       // ---- Draft: full save ----
@@ -1122,16 +1155,16 @@ module.exports = function timeSheetApi(connection) {
       if (mode === 'ADD') {
         await conn.execute(
           `INSERT INTO time_sheet_hdr
-             (TSHT_NO, TSHT_DATE, EMP_CODE, REMARKS, STATUS, CREATED_BY, SAL_SCHEME, ${TOT_COLS.join(', ')}, ${SNAP_COLS.join(', ')})
-           VALUES (?, ?, ?, ?, 'D', ?, ?, ${[...TOT_COLS, ...SNAP_COLS].map(() => '?').join(', ')})`,
+             (TSHT_NO, TSHT_DATE, EMP_CODE, REMARKS, STATUS, VERSION, CREATED_BY, SAL_SCHEME, ${TOT_COLS.join(', ')}, ${SNAP_COLS.join(', ')})
+           VALUES (?, ?, ?, ?, 'D', 1, ?, ?, ${[...TOT_COLS, ...SNAP_COLS].map(() => '?').join(', ')})`,
           [no, month.first, calc.emp.EMP_CODE, remarks || null, user, calc.scheme.code, ...totVals, ...snapVals],
         );
       } else {
         await conn.execute(
           `UPDATE time_sheet_hdr
-              SET REMARKS = ?, EDITED_BY = ?, EDITED_DT = NOW(), SAL_SCHEME = ?, ${[...TOT_COLS, ...SNAP_COLS].map((c) => `${c} = ?`).join(', ')}
+              SET REMARKS = ?, EDITED_BY = ?, EDITED_DT = NOW(), VERSION = ?, SAL_SCHEME = ?, ${[...TOT_COLS, ...SNAP_COLS].map((c) => `${c} = ?`).join(', ')}
             WHERE TSHT_NO = ?`,
-          [remarks || null, user, calc.scheme.code, ...totVals, ...snapVals, no],
+          [remarks || null, user, newVersion, calc.scheme.code, ...totVals, ...snapVals, no],
         );
       }
 
@@ -1164,11 +1197,11 @@ module.exports = function timeSheetApi(connection) {
       }
 
       await conn.commit();
-      res.json({ ok: true, tshtNo: no, status: 'D', rows: calc.rows });
+      res.json({ ok: true, tshtNo: no, status: 'D', rows: calc.rows, version: newVersion });
     } catch (e) {
       if (conn) await conn.rollback().catch(() => { });
-      if (e.code === 'ER_DUP_ENTRY') e = httpErr(409, 'This time sheet was just saved by another user — reopen it in EDIT');
-      send(res, e);
+      const month = parseMonth(tshtDate);
+      send(res, clashErr(e, month && empCode ? tsNoOf(month.first, empCode) : ''));
     } finally {
       if (conn) conn.release();
     }
@@ -1184,6 +1217,10 @@ module.exports = function timeSheetApi(connection) {
       await conn.beginTransaction();
       const { hdr, calc } = await loadStoredSheet(no, conn, true);
       if (hdr.STATUS !== 'D') throw httpErr(409, `Time sheet ${no} is already time-approved`);
+      // the approver approves what their own Save stored — not a save another user made after it
+      const wantVersion = sentVersion(req.body && req.body.version);
+      if (wantVersion !== null && wantVersion !== Number(hdr.VERSION || 0))
+        throw httpErr(409, `Time sheet ${no} was changed by ${hdr.EDITED_BY || 'another user'} just now — reopen it, check and approve again`);
       await assertPayrollOpen(runOn(conn), hdr.TSHT_DATE, 'Time approval');
       // the stored pay must still be the pay in force for the month (no salary revision since the last save)
       const [snap] = await conn.query('SELECT BASIC_SAL FROM time_sheet_hdr WHERE TSHT_NO = ?', [no]);
@@ -1200,12 +1237,12 @@ module.exports = function timeSheetApi(connection) {
           [r.normalHrs, r.normalOt, r.holidayOt, no, r.dayNo, r.seqNo],
         );
       }
-      await conn.execute('UPDATE time_sheet_hdr SET STATUS = "T", TIME_APPR_BY = ?, TIME_APPR_DT = NOW() WHERE TSHT_NO = ?', [user, no]);
+      await conn.execute('UPDATE time_sheet_hdr SET STATUS = "T", TIME_APPR_BY = ?, TIME_APPR_DT = NOW(), VERSION = VERSION + 1 WHERE TSHT_NO = ?', [user, no]);
       await conn.commit();
-      res.json({ ok: true, tshtNo: no, status: 'T', rows: calc.rows });
+      res.json({ ok: true, tshtNo: no, status: 'T', rows: calc.rows, version: Number(hdr.VERSION || 0) + 1 });
     } catch (e) {
       if (conn) await conn.rollback().catch(() => { });
-      send(res, e);
+      send(res, clashErr(e, no));
     } finally {
       if (conn) conn.release();
     }
@@ -1225,12 +1262,12 @@ module.exports = function timeSheetApi(connection) {
       await assertJobAllocOpen(runOn(conn), hdr.TSHT_DATE, 'Job approval');
       const noJob = [...new Set(calc.rows.filter((r) => r.normalHrs + r.normalOt + r.holidayOt > 0 && !r.jobNo).map((r) => r.dayNo))];
       if (noJob.length) throw httpErr(400, `Enter a Job No on every worked day first (days ${noJob.join(', ')})`);
-      await conn.execute('UPDATE time_sheet_hdr SET STATUS = "A", APPROVED_BY = ?, APPROVED_DT = NOW() WHERE TSHT_NO = ?', [user, no]);
+      await conn.execute('UPDATE time_sheet_hdr SET STATUS = "A", APPROVED_BY = ?, APPROVED_DT = NOW(), VERSION = VERSION + 1 WHERE TSHT_NO = ?', [user, no]);
       await conn.commit();
-      res.json({ ok: true, tshtNo: no, status: 'A', rows: calc.rows });
+      res.json({ ok: true, tshtNo: no, status: 'A', rows: calc.rows, version: Number(hdr.VERSION || 0) + 1 });
     } catch (e) {
       if (conn) await conn.rollback().catch(() => { });
-      send(res, e);
+      send(res, clashErr(e, no));
     } finally {
       if (conn) conn.release();
     }
@@ -1248,12 +1285,16 @@ module.exports = function timeSheetApi(connection) {
       conn = await db.getConnection();
       await conn.beginTransaction();
       const { hdr } = await loadStoredSheet(no, conn, true);
+      // two admins pressing Revoke together must not step the sheet back twice
+      const fromStatus = req.body && req.body.fromStatus ? String(req.body.fromStatus) : null;
+      if (fromStatus && fromStatus !== hdr.STATUS)
+        throw httpErr(409, `Time sheet ${no} is now ${STATUS_TEXT[hdr.STATUS] || hdr.STATUS} (changed by another user) — reopen it; nothing was revoked`);
       let newStatus;
       if (hdr.STATUS === 'A') {
         await assertJobAllocOpen(runOn(conn), hdr.TSHT_DATE, 'Revoking the job approval');
         newStatus = 'T';
         await conn.execute(
-          'UPDATE time_sheet_hdr SET STATUS = "T", APPROVED_BY = NULL, APPROVED_DT = NULL, REVOKED_BY = ?, REVOKED_DT = NOW() WHERE TSHT_NO = ?',
+          'UPDATE time_sheet_hdr SET STATUS = "T", APPROVED_BY = NULL, APPROVED_DT = NULL, REVOKED_BY = ?, REVOKED_DT = NOW(), VERSION = VERSION + 1 WHERE TSHT_NO = ?',
           [user, no],
         );
       } else if (hdr.STATUS === 'T') {
@@ -1268,7 +1309,7 @@ module.exports = function timeSheetApi(connection) {
         }
         newStatus = 'D';
         await conn.execute(
-          'UPDATE time_sheet_hdr SET STATUS = "D", TIME_APPR_BY = NULL, TIME_APPR_DT = NULL, REVOKED_BY = ?, REVOKED_DT = NOW() WHERE TSHT_NO = ?',
+          'UPDATE time_sheet_hdr SET STATUS = "D", TIME_APPR_BY = NULL, TIME_APPR_DT = NULL, REVOKED_BY = ?, REVOKED_DT = NOW(), VERSION = VERSION + 1 WHERE TSHT_NO = ?',
           [user, no],
         );
       } else {
@@ -1277,10 +1318,10 @@ module.exports = function timeSheetApi(connection) {
       const { calc } = await loadStoredSheet(no, conn);
       await conn.commit();
       console.log(`[tsht] ${user} revoked ${hdr.STATUS === 'A' ? 'job' : 'time'} approval of ${no}`);
-      res.json({ ok: true, tshtNo: no, status: newStatus, rows: calc.rows });
+      res.json({ ok: true, tshtNo: no, status: newStatus, rows: calc.rows, version: Number(hdr.VERSION || 0) + 1 });
     } catch (e) {
       if (conn) await conn.rollback().catch(() => { });
-      send(res, e);
+      send(res, clashErr(e, no));
     } finally {
       if (conn) conn.release();
     }
