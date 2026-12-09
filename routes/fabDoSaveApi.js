@@ -125,17 +125,33 @@ module.exports = function (connection) {
           // ── Step 2: fab_do_dtl ──
           // Every line takes doNo — never the row's DO_NO, which carries the
           // provisional number the screen showed before the save.
+          //
+          // PANEL_NO: the job's panel no for the line (Job Query's Qty Dlv reads it).
+          // The screen sends it on a job D.O and null otherwise — no job means the
+          // "Panel No" column holds quotation item codes, not panels. A request
+          // from an older screen has no PANEL_NO key at all; then it is derived
+          // here the same way (job present + all-digit ITEM_CODE), so an old
+          // browser can't blank out panel numbers on save.
+          const hasJob = String(DoHdr.JobNo ?? "").trim() !== "";
+          const panelOf = (row) => {
+            if (Object.prototype.hasOwnProperty.call(row, "PANEL_NO")) {
+              return String(row.PANEL_NO ?? "").trim() || null;
+            }
+            const code = String(row.ITEM_CODE ?? "").trim();
+            return hasJob && /^\d+$/.test(code) ? code : null;
+          };
           const itemsQuery = `
-            INSERT INTO fab_do_dtl (INV_NO, SR_NO, INV_DATE, ITEM_CODE, INV_ITEM_DESC, INV_QTY, INV_UNIT)
+            INSERT INTO fab_do_dtl (INV_NO, SR_NO, INV_DATE, ITEM_CODE, INV_ITEM_DESC, INV_QTY, INV_UNIT, PANEL_NO)
             VALUES ?
             ON DUPLICATE KEY UPDATE
               INV_DATE      = VALUES(INV_DATE),
               ITEM_CODE     = COALESCE(VALUES(ITEM_CODE), ITEM_CODE),
               INV_ITEM_DESC = VALUES(INV_ITEM_DESC),
               INV_QTY       = COALESCE(VALUES(INV_QTY), INV_QTY),
-              INV_UNIT      = COALESCE(VALUES(INV_UNIT), INV_UNIT)`;
+              INV_UNIT      = COALESCE(VALUES(INV_UNIT), INV_UNIT),
+              PANEL_NO      = VALUES(PANEL_NO)`;
           const values = itemsData.map((row) => [
-            doNo, row.SR_NO, DoHdr.DoDt, row.ITEM_CODE, row.ITEM_NAME, row.QTY, row.UNIT,
+            doNo, row.SR_NO, DoHdr.DoDt, row.ITEM_CODE, row.ITEM_NAME, row.QTY, row.UNIT, panelOf(row),
           ]);
           const itemsResult = await q(conn, itemsQuery, [values]);
           console.log("DO_ITEMS Insert/Update:", itemsResult.affectedRows);

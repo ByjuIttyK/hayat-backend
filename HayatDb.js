@@ -5570,17 +5570,16 @@ app.get("/api/fabdoitems/:doNo", function (req, res) {
   console.log("DO_DO_DTL", req.params.doNo);
   connection.query(
     "SELECT a.INV_NO DO_NO, DATE_FORMAT(a.INV_DATE,'%d%m%Y') AS DO_DATE,  " +
-    " a.SR_NO,  a.ITEM_CODE,a.INV_ITEM_DESC AS ITEM_DESC ,a.INV_QTY AS QTY ,a.INV_UNIT as UNIT  " +
+    " a.SR_NO,  a.ITEM_CODE, a.PANEL_NO, a.INV_ITEM_DESC AS ITEM_DESC ,a.INV_QTY AS QTY ,a.INV_UNIT as UNIT  " +
     "from fab_do_dtl a " +
     "WHERE a.INV_NO = ? order by a.sr_no",
-    [req.params.doNo],   // <-- Missing comma before!
+    [req.params.doNo],
     (err, results) => {
       if (err) {
         console.error(err);
         res.status(500).send("Database error");
         return;
       }
-      console.log('Fab do Details', results);
       res.json(results);
     }
   );
