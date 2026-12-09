@@ -8025,3 +8025,5 @@ app.use("/api", require("./routes/jobPanelDocs")(connection));
 app.use("/api", require("./routes/bankStEntry")(connection));
 //
 app.use("/api", require("./routes/accruedOtApi")(connection));
+//
+app.use("/api", authMiddleware, require("./routes/bankStPrintApi")(connection));
