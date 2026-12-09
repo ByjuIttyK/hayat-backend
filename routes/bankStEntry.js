@@ -33,6 +33,22 @@
 //   Revoke  deletes the vouchers and releases their numbers; the lines keep accounts, dates and ticks.
 //   Users   bank_st_batch.VERSION: a batch changed by another user since it was opened is refused (409).
 //   bank_st_entry_log is no longer written — bank_st_batch_dtl holds the same information.
+//
+// 09-Dec-2026 vouchers header filled for RV / PV, so the voucher opens complete in RvEntBank / PvEnt:
+//   ACC_CODE = Dr a/c, CUST_CODE = Cr a/c   (PV: party / bank · RV: bank / party)
+//   AMOUNT = AMOUNT_FRGN = the line amount, CUR_CODE = 01 (AED), CONV_RATE = 1
+//   PAID_TO (PV) = bank_st_batch_dtl.PAID_TO — entered on the screen, defaults to the account name
+//   Written on Approve for every RV / PV of the batch (also unchanged ones — so a re-approve fills
+//   vouchers posted before this change). Save copies a changed Paid To onto an already posted PV.
+//   Paid To is header text only: it is not part of the voucher signature, so changing it never
+//   regenerates the voucher (and is allowed on a reconciled one).
+//   Needs: ALTER TABLE bank_st_batch_dtl ADD COLUMN PAID_TO VARCHAR(120) NULL AFTER ACC_HEAD;
+//
+// 09-Dec-2026 Regenerate chosen lines: a posted line sent with regen = true has its voucher rebuilt
+//   under its number on Approve even when nothing changed (tran_acc, adj_dtl, rcp_on_acc rewritten,
+//   vouchers header updated). A bank-charge JV is rebuilt whole when any of its lines is marked.
+//   Same rules as any change: a reconciled / settled voucher or one outside ac_period is refused.
+//   Ignored on Save; nothing is stored — the mark is for that Approve only.
 
 const express = require("express");
 const crypto = require("crypto");
@@ -49,6 +65,8 @@ const CFG = {
   REF_LEN: 20,                                    // tran_acc.REF_NO varchar(20)
   BATCH_PREFIX: "BSE",                            // batch no. BSE-2026-0001
   RECO_TABLE: "gl_bank_txn_link",                 // Bank Reconciliation matches (TRAN_TYPE, VCHR_NO)
+  CUR_LOCAL: "01",                                // vouchers.CUR_CODE of a local-currency (AED) voucher
+  PAID_TO_LEN: 120,                               // vouchers.PAID_TO / bank_st_batch_dtl.PAID_TO
 };
 // vouchers header: each value goes to the first of its candidate columns that exists in the table
 // (read from information_schema once), so the insert follows the real table.
@@ -63,6 +81,14 @@ const VOUCHER_FIELDS = {
   CREATED_ON:     ["CREATED_ON"],
   LAST_EDITED_BY: ["LAST_EDITED_BY"],
   LAST_EDITED_ON: ["LAST_EDITED_ON"],
+  // header figures the RV / PV entry screens read (09-Dec-2026)
+  ACC_CODE:       ["ACC_CODE"],
+  CUST_CODE:      ["CUST_CODE"],
+  AMOUNT:         ["AMOUNT"],
+  PAID_TO:        ["PAID_TO"],
+  CUR_CODE:       ["CUR_CODE"],
+  CONV_RATE:      ["CONV_RATE"],
+  AMOUNT_FRGN:    ["AMOUNT_FRGN"],
 };
 // ──────────────────────────────────────────────────────────────────────────────
 
@@ -97,16 +123,19 @@ const normLine = (l, i) => ({
   type: ["RV", "PV", "JV", "CHQ"].includes(l.type) ? l.type : "CHQ",
   accCode: l.accCode ? cut(String(l.accCode).trim(), 20) : null,
   accHead: cut(l.accHead, 100) || null,
+  paidTo: cut(String(l.paidTo ?? "").trim(), CFG.PAID_TO_LEN) || null,
   vat: !!l.vat,
   vchrDate: isoDate(l.vchrDate) || isoDate(l.txnDate || l.date),
   settle: Array.isArray(l.settle) ? l.settle.filter(s => Number(s.amt) > 0) : [],
   fromRule: cut(l.fromRule, 5) || null,
   sel: !!l.sel,
+  regen: !!l.regen,              // Approve: rebuild this line's voucher even if unchanged
 });
 /** bank_st_batch_dtl row → line */
 const dtlToLine = (r) => ({
   lineNo: r.LINE_NO, txnDate: r.TXN_DATE, txnId: r.TXN_ID, chqNo: r.CHQ_NO, ref: r.REF_NO, desc: r.DESCRIPTION || "",
   debit: Number(r.DEBIT) || 0, credit: Number(r.CREDIT) || 0, type: r.LINE_TYPE, accCode: r.ACC_CODE, accHead: r.ACC_HEAD,
+  paidTo: r.PAID_TO || null,
   vat: r.VAT_SPLIT === "Y", vchrDate: r.VCHR_DATE,
   settle: (() => { try { return JSON.parse(r.SETTLE_JSON || "[]"); } catch { return []; } })(),
   fromRule: r.FROM_RULE || "", sel: r.SELECTED === "Y",
@@ -314,7 +343,7 @@ module.exports = function (connection) {
   async function loadLines(conn, batchNo) {
     const [rows] = await conn.query(
       `SELECT LINE_NO, DATE_FORMAT(TXN_DATE,'%Y-%m-%d') AS TXN_DATE, TXN_ID, CHQ_NO, REF_NO, DESCRIPTION, DEBIT, CREDIT,
-              LINE_TYPE, ACC_CODE, ACC_HEAD, VAT_SPLIT, DATE_FORMAT(VCHR_DATE,'%Y-%m-%d') AS VCHR_DATE, SETTLE_JSON,
+              LINE_TYPE, ACC_CODE, ACC_HEAD, PAID_TO, VAT_SPLIT, DATE_FORMAT(VCHR_DATE,'%Y-%m-%d') AS VCHR_DATE, SETTLE_JSON,
               FROM_RULE, SELECTED, TRAN_TYPE, VCHR_NO, POSTED_SIG
          FROM bank_st_batch_dtl WHERE BATCH_NO = ? ORDER BY LINE_NO`, [batchNo]);
     return rows.map(dtlToLine);
@@ -518,6 +547,13 @@ module.exports = function (connection) {
     const oldLines = batchNo ? await loadLines(conn, batchNo) : [];
     const oldDates = await voucherDates(conn, [...new Set(oldLines.filter(l => l.vchrNo).map(l => keyOf(l.tranType, l.vchrNo)))]);
     const plan = planPosting(lines, oldLines, oldDates);
+    // lines marked "regenerate" (Approve only): their unchanged vouchers are rebuilt under their numbers
+    let regenerated = 0;
+    if (approve) {
+      for (const v of plan.vouchers) {
+        if (v.state === "same" && v.lines.some(l => l.regen)) { v.state = "changed"; regenerated++; }
+      }
+    }
     const touched = [...plan.vouchers.filter(v => v.state === "changed").map(v => v.key), ...plan.removed.map(o => o.key)];
 
     // ---- vouchers that can no longer change ----
@@ -612,15 +648,28 @@ module.exports = function (connection) {
     const rows = lines.sort((a, b) => a.lineNo - b.lineNo).map(l => {
       const p = postedOf.get(l.lineNo) || {};
       return [batchNo, l.lineNo, l.txnDate, l.txnId, l.chqNo, l.ref, l.desc, l.debit, l.credit, l.type, l.accCode, l.accHead,
-        l.vat ? "Y" : "N", l.vchrDate, JSON.stringify(l.settle || []), l.fromRule, l.sel ? "Y" : "N",
+        l.paidTo || null, l.vat ? "Y" : "N", l.vchrDate, JSON.stringify(l.settle || []), l.fromRule, l.sel ? "Y" : "N",
         p.tranType || null, p.vchrNo || null, p.postedSig || null];
     });
     for (let i = 0; i < rows.length; i += 200) {
       const part = rows.slice(i, i + 200);
       await conn.query(
         `INSERT INTO bank_st_batch_dtl (BATCH_NO, LINE_NO, TXN_DATE, TXN_ID, CHQ_NO, REF_NO, DESCRIPTION, DEBIT, CREDIT, LINE_TYPE,
-                                        ACC_CODE, ACC_HEAD, VAT_SPLIT, VCHR_DATE, SETTLE_JSON, FROM_RULE, SELECTED, TRAN_TYPE, VCHR_NO, POSTED_SIG)
+                                        ACC_CODE, ACC_HEAD, PAID_TO, VAT_SPLIT, VCHR_DATE, SETTLE_JSON, FROM_RULE, SELECTED, TRAN_TYPE, VCHR_NO, POSTED_SIG)
          VALUES ?`, [part]);
+    }
+
+    // ---- vouchers header of the batch's RV / PV (09-Dec-2026) ----
+    //   Approve: every RV / PV of the plan gets its full header (Dr / Cr a/c, amount, currency, Paid To).
+    //   Save:    only Paid To of an already posted PV (accounts / amounts change only through Approve).
+    if (approve) {
+      for (const v of plan.vouchers) if (v.kind !== "JV" && v.no) await setVoucherHdr(conn, v, bankCode, false);
+    } else {
+      for (const l of lines) {
+        const p = postedOf.get(l.lineNo);
+        if (p && p.vchrNo && p.tranType === CFG.TT.PV && l.type === "PV")
+          await setVoucherHdr(conn, { kind: "PV", tt: p.tranType, no: p.vchrNo, lines: [l] }, bankCode, true);
+      }
     }
 
     // ---- learn account rules (Approve only) ----
@@ -640,8 +689,37 @@ module.exports = function (connection) {
       changed: plan.vouchers.filter(v => v.state === "changed").length,
       unchanged: plan.vouchers.filter(v => v.state === "same").length,
       deleted: plan.removed.length,
+      regenerated,                // of `changed`: rebuilt only because the user marked them
     };
     return { batchNo, version, status, summary };
+  }
+
+  /**
+   * vouchers header of one RV / PV: ACC_CODE = Dr a/c, CUST_CODE = Cr a/c, AMOUNT, AED currency, Paid To.
+   * paidToOnly: just PAID_TO (Save of a posted PV). Columns missing in vouchers are skipped.
+   */
+  async function setVoucherHdr(conn, v, bankCode, paidToOnly) {
+    const vmap = await getVoucherMap(conn);
+    const l = v.lines[0];
+    const amt = lineAmt(l);
+    const paidTo = v.kind === "PV" ? cut(l.paidTo || l.accHead || "", CFG.PAID_TO_LEN) || null : undefined;
+    const vals = paidToOnly
+      ? { PAID_TO: paidTo }
+      : {
+          ACC_CODE: v.kind === "RV" ? bankCode : l.accCode,  // Dr
+          CUST_CODE: v.kind === "RV" ? l.accCode : bankCode, // Cr
+          AMOUNT: amt,
+          AMOUNT_FRGN: amt,
+          CUR_CODE: CFG.CUR_LOCAL,
+          CONV_RATE: 1,
+          ...(v.kind === "PV" ? { PAID_TO: paidTo } : {}),
+        };
+    const keys = Object.keys(vals).filter((k) => vmap[k] && vals[k] !== undefined);
+    if (!keys.length) return;
+    const fit = (k, x) => (typeof x === "string" && vmap[k].len ? cut(x, vmap[k].len) : x);
+    await conn.execute(
+      `UPDATE vouchers SET ${keys.map((k) => `${vmap[k].col} = ?`).join(", ")} WHERE ${vmap.TRAN_TYPE.col} = ? AND ${vmap.VCHR_NO.col} = ?`,
+      [...keys.map((k) => fit(k, vals[k])), v.tt, v.no]);
   }
 
   /** writes the vouchers of a plan: new ones numbered, changed ones rebuilt under their number, removed ones deleted */
