@@ -9,6 +9,8 @@
 //          header discount spread over the lines (DISCOUNT / AMOUNT), plus quot_hdr.VAT_PERC.
 //   mat  : material cost from tran_acc, TRAN_TYPE '21' (store issues), debit lines,
 //          by JOB_NO and PANEL_NO — the same lines Transaction Query shows.
+//   dlv  : qty delivered, SUM(fab_do_dtl.INV_QTY) for the job's DOs (fab_do_hdr.JOB_NO),
+//          cancelled DOs left out.
 //
 // Panel numbers are keyed as LPAD(TRIM(x), 4, '0') on every side, because
 // job_panels.SR_NO, quot_item.SR_NO and fab_inv_dtl.PANEL_NO hold "1", "001"
@@ -68,11 +70,23 @@ module.exports = function (connection) {
          AND TRIM(IFNULL(t.PANEL_NO, '')) <> ''
        GROUP BY LPAD(TRIM(t.PANEL_NO), 4, '0')`;
 
+    // Qty delivered per panel: fab_do_dtl lines of this job's DOs (job is on fab_do_hdr),
+    // cancelled DOs left out.
+    const dlvSql = `
+      SELECT LPAD(TRIM(d.PANEL_NO), 4, '0') AS PANEL_NO,
+             ROUND(SUM(IFNULL(d.INV_QTY, 0)), 2) AS DLV_QTY
+        FROM fab_do_hdr h
+        JOIN fab_do_dtl d ON d.INV_NO = h.INV_NO
+       WHERE h.JOB_NO = ?
+         AND IFNULL(h.INV_CANCELLED, 'N') <> 'Y'
+         AND TRIM(IFNULL(d.PANEL_NO, '')) <> ''
+       GROUP BY LPAD(TRIM(d.PANEL_NO), 4, '0')`;
+
     try {
-      const [inv, quot, mat] = await Promise.all([
-        run(invSql, [jobNo]), run(quotSql, [jobNo]), run(matSql, [jobNo]),
+      const [inv, quot, mat, dlv] = await Promise.all([
+        run(invSql, [jobNo]), run(quotSql, [jobNo]), run(matSql, [jobNo]), run(dlvSql, [jobNo]),
       ]);
-      res.json({ inv, quot, mat });
+      res.json({ inv, quot, mat, dlv });
     } catch (err) {
       console.error("job-panel-invquot error:", err);
       res.status(500).json({ error: err.message });
