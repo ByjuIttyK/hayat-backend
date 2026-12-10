@@ -8028,3 +8028,5 @@ app.use("/api", require("./routes/accruedOtApi")(connection));
 app.use("/api", authMiddleware, require("./routes/bankStPrintApi")(connection));
 //
 app.use("/api", authMiddleware, require("./routes/fabDoList")(connection));
+//
+app.use("/api", require("./routes/fabInvQuotApi")(connection));
