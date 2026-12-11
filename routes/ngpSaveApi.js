@@ -21,7 +21,8 @@
 // G/L voucher (tran_acc, TRAN_TYPE '07', VCHR_NO = PRCH_NO, DATTE = PRCH_DATE):
 //   Cr  Supplier                     Net amount   (Gross − Discount + VAT)
 //   Dr  Each grid line A/c Code      Line amount
-//   Dr  142-004-0-001  Input VAT     VAT amount
+//   Dr  142-004-0-001  Input VAT     VAT amount   (includes VAT on courier)
+//   Dr  601-002-0-001  Courier       Courier charges (only when entered)
 //   Cr  502-001-0-002  Discount      Discount amount
 //   NARRATION1 on every line = "Inv.No <no> Dt <dd/mm/yyyy>"
 
@@ -32,6 +33,7 @@ const NGP_GL = {
   TRAN_TYPE: "07",
   VAT_ACC: "142-004-0-002",
   DISC_ACC: "502-001-0-002",
+  COURIER_ACC: "601-002-0-001", // courier charges on the supplier's invoice (same as Local / Non-Stock)
   NARR1_MAX: 60, // width of tran_acc.NARRATION1
 };
 
@@ -98,8 +100,11 @@ module.exports = function (connection) {
         .filter((l) => l.acc);
       const gross = r2(lines.reduce((s, l) => s + l.amt, 0));
       const disc = r2(ngpNum(netData.discAmt));
-      const vat = r2(ngpNum(netData.VatAmt));
-      const net = r2(gross - disc + vat);
+      const vat = r2(ngpNum(netData.VatAmt));              // includes the VAT on courier
+      const courier = r2(ngpNum(netData.CourierChg));      // part of the taxable amount
+      const courierAcc = String(netData.CourierAcc || NGP_GL.COURIER_ACC).trim();
+      if (courier < 0) return res.status(400).json({ message: "Courier charges cannot be negative" });
+      const net = r2(gross - disc + courier + vat);
       if (Math.abs(net - ngpNum(netData.AMOUNT)) > 0.01) {
         console.warn(`NGP ${givenNo}: screen net ${netData.AMOUNT} ≠ computed net ${net}; using computed`);
       }
@@ -108,6 +113,7 @@ module.exports = function (connection) {
       const legs = [
         { acc: supCd, amt: -net },
         ...lines.map((l) => ({ acc: l.acc, amt: l.amt })),
+        { acc: courierAcc, amt: courier },
         { acc: NGP_GL.VAT_ACC, amt: vat },
         { acc: NGP_GL.DISC_ACC, amt: -disc },
       ].filter((l) => l.amt !== 0);
@@ -164,8 +170,8 @@ module.exports = function (connection) {
           // overwriting another user's voucher. EDIT keeps the upsert (row is
           // confirmed to exist and locked above).
           const insertPart = `
-            INSERT INTO ngp_net (PRCH_NO, PRCH_DATE, SUP_CODE, INV_NO, INV_DATE, NARRATION, DISCOUNT, AMOUNT)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
+            INSERT INTO ngp_net (PRCH_NO, PRCH_DATE, SUP_CODE, INV_NO, INV_DATE, NARRATION, DISCOUNT, COURIER_CHG, AMOUNT)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`;
           const upsertPart = `
             ON DUPLICATE KEY UPDATE
               PRCH_DATE = VALUES(PRCH_DATE),
@@ -174,11 +180,12 @@ module.exports = function (connection) {
               INV_DATE  = VALUES(INV_DATE),
               NARRATION = VALUES(NARRATION),
               DISCOUNT  = VALUES(DISCOUNT),
+              COURIER_CHG = VALUES(COURIER_CHG),
               AMOUNT    = VALUES(AMOUNT)`;
           const netResult = await q(
             conn,
             mode === "ADD" ? insertPart : insertPart + upsertPart,
-            [vchrNo, vchrDt, supCd, invNo, invDt, netData.Narration, disc, net]
+            [vchrNo, vchrDt, supCd, invNo, invDt, netData.Narration, disc, courier, net]
           );
           console.log(`NGP_NET ${mode}:`, vchrNo, netResult.affectedRows);
 

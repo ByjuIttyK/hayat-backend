@@ -46,6 +46,18 @@ module.exports = function (connection) {
     }
     const currentTime = new Date().toTimeString().slice(0, 8);
 
+    // ── Courier charges (header) ──
+    // Dr COURIER_ACC (601-002-0-001) by the courier amount, Dr Input VAT by the
+    // VAT on it at the header VAT %. The supplier credit (netAmt from the
+    // screen) already includes both. The VAT on courier is also already inside
+    // VAT_AMOUNT, so the header's VAT total stays right for the VAT return.
+    // NOTE: INV_NET_AMT (generated column) is NOT changed, so it excludes the
+    // courier amount — the supplier ledger (tran_acc) carries the full amount.
+    const r2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
+    const courierChg = r2(String(netData.COURIER_CHG ?? 0).replace(/,/g, ""));
+    const courierAcc = String(netData.COURIER_ACC || "601-002-0-001").trim();
+    const courierVat = r2(courierChg * (Number(netData.VAT_PERC) || 0) / 100);
+
     // One complete save in its own transaction. Returns the PJV_NO it saved.
     const saveOnce = async () => {
       // Obtain a dedicated promise connection for transaction support
@@ -76,19 +88,21 @@ module.exports = function (connection) {
         // confirmed to exist and locked above).
         const insertPart = `INSERT INTO purchase_hdr_ns
              (PJV_NO, PJV_DATE, SUP_CODE, INV_NO, INV_DATE, LPO_NO,  DR_CODE,
-              NARRATION, INV_GRS_AMT, DISC_PER, DISCOUNT, RND_OFF, VAT_PERC, VAT_AMOUNT)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`;
+              NARRATION, INV_GRS_AMT, DISC_PER, DISCOUNT, RND_OFF, VAT_PERC, VAT_AMOUNT, COURIER_CHG)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`;
         const upsertPart = `
            ON DUPLICATE KEY UPDATE
              PJV_DATE=VALUES(PJV_DATE), SUP_CODE=VALUES(SUP_CODE), INV_NO=VALUES(INV_NO),
              INV_DATE=VALUES(INV_DATE), LPO_NO=VALUES(LPO_NO), DR_CODE=VALUES(DR_CODE),
              NARRATION=VALUES(NARRATION), INV_GRS_AMT=VALUES(INV_GRS_AMT),
              DISC_PER=VALUES(DISC_PER), DISCOUNT=VALUES(DISCOUNT), RND_OFF=VALUES(RND_OFF),
-             VAT_PERC=VALUES(VAT_PERC), VAT_AMOUNT=VALUES(VAT_AMOUNT)`;
+             VAT_PERC=VALUES(VAT_PERC), VAT_AMOUNT=VALUES(VAT_AMOUNT),
+             COURIER_CHG=VALUES(COURIER_CHG)`;
         await conn.query(mode === "ADD" ? insertPart : insertPart + upsertPart, [
           pjvNo, netData.PJV_DATE, netData.SUP_CODE, netData.INV_NO, netData.INV_DATE,
           netData.LPO_NO, netData.DR_CODE, netData.NARRATION, netData.INV_GRS_AMT,
           netData.DISC_PER, netData.DISCOUNT, netData.RND_OFF, netData.VAT_PERC, netData.VAT_AMOUNT,
+          courierChg,
         ]);
         console.log(`purchase_hdr_ns ${mode}:`, pjvNo);
 
@@ -139,7 +153,29 @@ module.exports = function (connection) {
           );
         }
 
-        // Credit line
+        // Courier charges — Dr Courier A/c + Dr Input VAT on it (only when entered)
+        if (courierChg > 0) {
+          i++;
+          await conn.query(
+            `INSERT INTO tran_acc (TRAN_TYPE, vchr_no, DATTE, ACC_CODE, AMOUNT, DB_CR,
+               NARRATION1, NARRATION2, SR_NO, TRANS_DATE, TRANS_TIME)
+             VALUES ('07', ?, ?, ?, ?, 'D', ?, ?, ?, CURDATE(), ?)`,
+            [pjvNo, netData.PJV_DATE, courierAcc, courierChg,
+              `Inv:${netData.INV_NO}:${netData.INV_DATE}`, `Courier - ${netData.supName ?? ""}`.slice(0, 100), i, currentTime]
+          );
+          if (courierVat > 0) {
+            i++;
+            await conn.query(
+              `INSERT INTO tran_acc (TRAN_TYPE, vchr_no, DATTE, ACC_CODE, AMOUNT, DB_CR,
+                 NARRATION1, NARRATION2, SR_NO, TRANS_DATE, TRANS_TIME)
+               VALUES ('07', ?, ?, ?, ?, 'D', ?, ?, ?, CURDATE(), ?)`,
+              [pjvNo, netData.PJV_DATE, '142-004-0-001', courierVat,
+                `Inv:${netData.INV_NO}:${netData.INV_DATE}`, `VAT on courier - ${netData.supName ?? ""}`.slice(0, 100), i, currentTime]
+            );
+          }
+        }
+
+        // Credit line — supplier, Net Amount (includes courier + VAT on courier)
         await conn.query(
           `INSERT INTO tran_acc (TRAN_TYPE, vchr_no, DATTE, ACC_CODE, AMOUNT, DB_CR, NARRATION1, NARRATION2, SR_NO, TRANS_DATE, TRANS_TIME)
            VALUES ('07', ?, ?, ?, ?, 'C', ?, ?, ?, CURDATE(), ?)`,
