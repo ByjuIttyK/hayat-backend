@@ -4835,25 +4835,25 @@ app.get("/api/purchaseHdr/:vch", function (req, res) {
 //Non-Stock
 app.get("/api/purchnsHdr/:vch", function (req, res) {
   connection.query(
-    "select a.PJV_NO,DATE_FORMAT(a.PJV_DATE,'%d/%m/%Y') PJV_DATE, a.SUP_CODE,a.DR_CODE, " +
-    " b.SUP_NAME, COALESCE(a.INV_NET_AMT, 0) AS INV_AMOUNT , COALESCE(a.DISCOUNT,0) AS DISCOUNT ,a.LPO_NO,a.INV_NO, " +
-    " DATE_FORMAT(a.INV_DATE,'%d/%m/%Y') INV_DATE ,a.NARRATION ,COALESCE(a.VAT_AMOUNT,0) AS VAT_AMOUNT " +
-    " from purchase_hdr_ns a left outer join  sup_mst b on b.sup_code = a.SUP_CODE  WHERE  a.PJV_NO =?  ",
-
+    "select a.PJV_NO, DATE_FORMAT(a.PJV_DATE,'%d/%m/%Y') PJV_DATE, a.SUP_CODE, a.DR_CODE, " +
+    " b.SUP_NAME, COALESCE(a.INV_NET_AMT, 0) AS INV_AMOUNT, COALESCE(a.INV_NET_AMT, 0) AS INV_NET_AMT, " +
+    " COALESCE(a.INV_GRS_AMT, 0) AS INV_GRS_AMT, COALESCE(a.DISC_PER, 0) AS DISC_PER, " +
+    " COALESCE(a.DISCOUNT, 0) AS DISCOUNT, a.LPO_NO, a.INV_NO, " +
+    " DATE_FORMAT(a.INV_DATE,'%d/%m/%Y') INV_DATE, a.NARRATION, " +
+    " COALESCE(a.VAT_PERC, 5) AS VAT_PERC, COALESCE(a.VAT_AMOUNT, 0) AS VAT_AMOUNT, " +
+    " COALESCE(a.RND_OFF, 0) AS RND_OFF, COALESCE(a.COURIER_CHG, 0) AS COURIER_CHG " +
+    " from purchase_hdr_ns a left outer join sup_mst b on b.sup_code = a.SUP_CODE WHERE a.PJV_NO = ? ",
     [req.params.vch],
-
     function (err, result) {
       if (err) {
-        throw err;
-      } else {
-        //   console.log("Oracle Purchase LC LST", result.rows);
-        res.json(result);
-        console.log("PURCHASE_HDR", result)
+        // throw inside a query callback crashes the whole API — answer with an error instead
+        console.warn("purchnsHdr error:", err.message);
+        return res.status(500).json({ message: err.sqlMessage || err.message });
       }
+      res.json(result);
     }
   );
 });
-
 //
 app.get("/api/itemArticleNo/:itemCode", function (req, res) {
   console.log("ITEM ARTICLE_NO == param ", req.params.itemCode);
