@@ -66,6 +66,13 @@
 //   An approved voucher cannot be edited or deleted — revoke it first.
 //   Voucher nos are LS26-001 (3 digits) so <LS_NO>-1 fits tran_acc.VCHR_NO varchar(10).
 //   Needs sql: see sql/leave_sal_pay_approval.sql
+// 11-Dec-2026 — SALARY ADVANCE recovered on a Leave Salary (L) voucher:
+//   the employee's Salary Advance A/c (payroll_mst.SAL_ADV_AC, acc_mst REPORT_LN 12 / GL_CODE 1208) and its Dr book
+//   balance on the voucher date (tran_acc, this voucher left out — same basis as the provision a/c balance) come in ctx;
+//   SAL_ADV_ADJ (editable on the screen, up to the balance and to what is left after ADV_ADJ) is credited to SAL_ADV_AC
+//   on the Payment Voucher:  Cr SAL_ADV_AC  SAL_ADV_ADJ.   NET_PAY = AMOUNT − ADV_ADJ − SAL_ADV_ADJ.
+//   Needs sql: ALTER TABLE leave_sal_pay ADD SAL_ADV_ADJ decimal(12,2) NOT NULL DEFAULT 0 AFTER ADV_ACC_CODE,
+//                                        ADD SAL_ADV_AC varchar(20) NULL AFTER SAL_ADV_ADJ;
 const express = require("express");
 const { engine } = require("./leaveApi");
 const { availableDays } = require("./leaveSalBasis");
@@ -129,12 +136,14 @@ module.exports = function (connection) {
     SELECT e.EMP_CODE, e.EMP_NAME, e.EMP_STATUS, DATE_FORMAT(e.APPT_DT, '%Y-%m-%d') AS APPT_DT,
            COALESCE(h.LEAVE_DAYS_PA, 30) AS LEAVE_DAYS_PA, COALESCE(h.LEAVE_OPBAL, 0) AS LEAVE_OPBAL,
            DATE_FORMAT(h.LEAVE_OPBAL_DT, '%Y-%m-%d') AS LEAVE_OPBAL_DT, COALESCE(p.BASIC_SAL, 0) AS BASIC_SAL,
-           e.EMP_CATG, TRIM(cm.LS_EXP_AC) AS LS_EXP_AC, xa.AC_HEAD AS LS_EXP_HEAD
+           e.EMP_CATG, TRIM(cm.LS_EXP_AC) AS LS_EXP_AC, xa.AC_HEAD AS LS_EXP_HEAD,
+           TRIM(p.SAL_ADV_AC) AS SAL_ADV_AC, sa.AC_HEAD AS SAL_ADV_HEAD
       FROM emp_mst e
       LEFT JOIN hr_mst h        ON h.EMP_CODE = e.EMP_CODE
       LEFT JOIN payroll_mst p   ON p.EMP_CODE = e.EMP_CODE
       LEFT JOIN emp_catg_mst cm ON cm.catg_code = e.EMP_CATG
       LEFT JOIN ac_list xa      ON xa.AC_CODE = TRIM(cm.LS_EXP_AC)
+      LEFT JOIN ac_list sa      ON sa.AC_CODE = TRIM(p.SAL_ADV_AC)
      WHERE e.EMP_CODE = ?`;
   const LEAVES_SQL = `
     SELECT a.LEAVE_NO, a.EMP_CODE, a.LEAVE_TYPE, lt.LEAVE_NAME, lt.IS_ANNUAL, a.STATUS, a.DAYS, a.ACT_DAYS,
@@ -153,6 +162,7 @@ module.exports = function (connection) {
            v.DAYS, v.BASIC_SAL, v.DAILY_RATE, v.AMOUNT, v.ADV_ADJ, v.NET_PAY,
            v.DR_ACC_CODE, d.AC_HEAD AS DR_ACC_HEAD, v.CR_ACC_CODE, c.AC_HEAD AS CR_ACC_HEAD,
            v.ADV_ACC_CODE, ad.AC_HEAD AS ADV_ACC_HEAD, v.PAY_REF, v.NARRATION,
+           COALESCE(v.SAL_ADV_ADJ, 0) AS SAL_ADV_ADJ, v.SAL_ADV_AC, sv.AC_HEAD AS SAL_ADV_HEAD,
            v.PROV_AMT, v.EXP_AMT, v.EXP_ACC_CODE, xe.AC_HEAD AS EXP_ACC_HEAD, v.CLR_AMT,
            DATE_FORMAT(v.CHQ_DATE, '%Y-%m-%d') AS CHQ_DATE, COALESCE(v.APPR_STATUS, 'N') AS APPR_STATUS, v.APPR_BY,
            DATE_FORMAT(v.APPR_DT, '%Y-%m-%d %H:%i') AS APPR_DT, v.PV_NO, v.CLR_VCHR, DATE_FORMAT(v.CLR_DT, '%Y-%m-%d') AS CLR_DT,
@@ -164,7 +174,8 @@ module.exports = function (connection) {
       LEFT JOIN ac_list d         ON d.AC_CODE = v.DR_ACC_CODE
       LEFT JOIN ac_list c         ON c.AC_CODE = v.CR_ACC_CODE
       LEFT JOIN ac_list ad        ON ad.AC_CODE = v.ADV_ACC_CODE
-      LEFT JOIN ac_list xe        ON xe.AC_CODE = v.EXP_ACC_CODE`;
+      LEFT JOIN ac_list xe        ON xe.AC_CODE = v.EXP_ACC_CODE
+      LEFT JOIN ac_list sv        ON sv.AC_CODE = v.SAL_ADV_AC`;
 
   const rowOf = async (no, db = null) => {
     const r = await run(db, `${ROW_SQL} WHERE v.LS_NO = ?${db ? " FOR UPDATE" : ""}`, [no]);
@@ -185,6 +196,22 @@ module.exports = function (connection) {
                              AND ((${GL.tranType} = ? AND ${GL.vchrNo} IN (x.LS_NO, COALESCE(x.CLR_VCHR, '')))
                                OR (${GL.tranType} = ? AND ${GL.vchrNo} = COALESCE(x.PV_NO, ''))))`,
       [lsAc, dt, excl || "", LS_TRAN_TYPE, PV_TYPE]);
+    return r2(r[0]?.bal);
+  };
+
+  // Dr book balance (Dr +) of the employee's salary advance a/c on the date (11-Dec-2026) — tran_acc, this voucher's
+  // own lines (clearance / PV / own JV) left out, the same basis as provBook
+  const salAdvBook = async (db, ac, dt, excl) => {
+    if (!ac) return 0;
+    const r = await run(db,
+      `SELECT COALESCE(SUM(CASE WHEN ${GL.dbCr} = 'D' THEN ${GL.amount} ELSE -${GL.amount} END), 0) AS bal
+         FROM ${GL.table}
+        WHERE ${GL.acc} = ? AND ${GL.date} <= ?
+          AND NOT EXISTS (SELECT 1 FROM leave_sal_pay x
+                           WHERE x.LS_NO = ?
+                             AND ((${GL.tranType} = ? AND ${GL.vchrNo} IN (x.LS_NO, COALESCE(x.CLR_VCHR, '')))
+                               OR (${GL.tranType} = ? AND ${GL.vchrNo} = COALESCE(x.PV_NO, ''))))`,
+      [ac, dt, excl || "", LS_TRAN_TYPE, PV_TYPE]);
     return r2(r[0]?.bal);
   };
 
@@ -219,7 +246,12 @@ module.exports = function (connection) {
       provBook: await provBook(db, ledger.lsAc, dt, excl),
       expAc: emp.LS_EXP_AC || null, expAcHead: emp.LS_EXP_HEAD || null, catg: emp.EMP_CATG || null,
     };
-    return { emp, basic, rate, bal, openAdvance: r2(advPaid - advAdj), payable, pays, ledger, split };
+    // salary advance a/c (Employee Master › Payroll) and its Dr balance — recovered on a leave salary voucher
+    const salAdv = {
+      ac: emp.SAL_ADV_AC || null, head: emp.SAL_ADV_HEAD || null,
+      balance: await salAdvBook(db, emp.SAL_ADV_AC || null, dt, excl),
+    };
+    return { emp, basic, rate, bal, openAdvance: r2(advPaid - advAdj), payable, pays, ledger, split, salAdv };
   };
 
   const lastAccounts = async () => {
@@ -349,6 +381,7 @@ module.exports = function (connection) {
           lsAc: c.ledger.lsAc || null, lsAcHead: c.ledger.lsAcHead || null, warnings: c.ledger.warnings,
         },
         split: c.split,
+        salAdv: c.salAdv,
         last: await lastAccounts(),
       });
     } catch (e) { send(res, e); }
@@ -410,6 +443,7 @@ module.exports = function (connection) {
   const readBody = (b) => ({
     LS_DT: b.LS_DT, EMP_CODE: up(b.EMP_CODE, 4), LS_TYPE: up(b.LS_TYPE, 1), LEAVE_NO: up(b.LEAVE_NO, 12),
     DAYS: r2(b.DAYS), AMOUNT: r2(b.AMOUNT), ADV_ADJ: r2(b.ADV_ADJ),
+    SAL_ADV_ADJ: r2(b.SAL_ADV_ADJ), SAL_ADV_AC: str(b.SAL_ADV_AC, 20),
     DR_ACC_CODE: str(b.DR_ACC_CODE, 20), CR_ACC_CODE: str(b.CR_ACC_CODE, 20), ADV_ACC_CODE: str(b.ADV_ACC_CODE, 20),
     PAY_REF: str(b.PAY_REF, 30), NARRATION: str(b.NARRATION, 200),
     CHQ_DATE: isYmd(b.CHQ_DATE) ? b.CHQ_DATE : null,
@@ -449,8 +483,20 @@ module.exports = function (connection) {
       if (v.ADV_ADJ > c.openAdvance + 0.001) throw fail(400, `Advance adjusted is more than the open advance (${c.openAdvance.toFixed(2)})`);
       if (v.ADV_ADJ > v.AMOUNT + 0.001) throw fail(400, "Advance adjusted is more than the leave salary");
       if (v.ADV_ADJ > 0 && !v.ADV_ACC_CODE) throw fail(400, "Select the employee advance account (credited with the advance adjusted)");
+      // salary advance recovered: Cr the employee's Salary Advance A/c (Employee Master › Payroll)
+      if (v.SAL_ADV_ADJ < 0) throw fail(400, "Salary advance recovered cannot be negative");
+      if (v.SAL_ADV_ADJ > 0) {
+        v.SAL_ADV_AC = c.salAdv.ac || null;
+        if (!v.SAL_ADV_AC) throw fail(400, `No Salary Advance A/c is set for ${c.emp.EMP_NAME} — set it in Employee Master › Payroll & Bank`);
+        if (v.SAL_ADV_ADJ > c.salAdv.balance + 0.005) {
+          throw fail(400, `Salary advance recovered is more than the balance of ${v.SAL_ADV_AC} on ${dmy(v.LS_DT)} (${c.salAdv.balance.toFixed(2)})`);
+        }
+        if (v.SAL_ADV_ADJ > r2(v.AMOUNT - v.ADV_ADJ) + 0.005) {
+          throw fail(400, `Salary advance recovered is more than what is left of the leave salary after the advance adjusted (${r2(v.AMOUNT - v.ADV_ADJ).toFixed(2)})`);
+        }
+      } else { v.SAL_ADV_ADJ = 0; v.SAL_ADV_AC = null; }
     } else if (v.LS_TYPE === "E") {
-      v.LEAVE_NO = null; v.ADV_ADJ = 0; v.ADV_ACC_CODE = null;
+      v.LEAVE_NO = null; v.ADV_ADJ = 0; v.ADV_ACC_CODE = null; v.SAL_ADV_ADJ = 0; v.SAL_ADV_AC = null;
       if (!(v.DAYS > 0)) throw fail(400, "Enter the days encashed");
       if (v.DAYS > c.bal.available + 0.001) {
         throw fail(400, `Only ${Math.max(c.bal.available, 0)} days are available on ${dmy(v.LS_DT)} — encashment cannot exceed the balance`);
@@ -460,7 +506,7 @@ module.exports = function (connection) {
         throw fail(400, `Encashment ${v.AMOUNT.toFixed(2)} is more than the leave salary ledger balance on ${dmy(v.LS_DT)} (${bal.toFixed(2)})`);
       }
     } else {
-      v.LEAVE_NO = null; v.ADV_ADJ = 0; v.ADV_ACC_CODE = null;
+      v.LEAVE_NO = null; v.ADV_ADJ = 0; v.ADV_ACC_CODE = null; v.SAL_ADV_ADJ = 0; v.SAL_ADV_AC = null;
       if (v.DAYS < 0) throw fail(400, "Days cannot be negative");
       if (v.DAYS > 0) v.AMOUNT = r2(v.DAYS * v.DAILY_RATE);
       if (!(v.AMOUNT > 0)) throw fail(400, "Enter the advance amount (or days)");
@@ -474,7 +520,7 @@ module.exports = function (connection) {
     if (cur && cur.LS_TYPE === "A" && v.LS_TYPE !== "A" && c.openAdvance < -0.001) {
       throw fail(400, "This advance is already adjusted on leave salary vouchers — its type cannot be changed");
     }
-    v.NET_PAY = r2(v.AMOUNT - v.ADV_ADJ);
+    v.NET_PAY = r2(v.AMOUNT - v.ADV_ADJ - v.SAL_ADV_ADJ);
 
     // leave salary / encashment: Dr the employee's own provision account with what is already provided in the
     // books, and the leave salary expense a/c of his category with the rest (provision JV is year-end only)
@@ -505,7 +551,8 @@ module.exports = function (connection) {
     if (v.CHQ_DATE && !v.PAY_REF) throw fail(400, "Enter the cheque no. for the cheque date");
     const bl = await bankList(db);
     if (!bl.some((b) => b.code === v.CR_ACC_CODE)) throw fail(400, `${v.CR_ACC_CODE} is not a bank / cash account in the Bank Master`);
-    const codes = [v.DR_ACC_CODE, v.CR_ACC_CODE, v.ADV_ADJ > 0 ? v.ADV_ACC_CODE : null, v.EXP_ACC_CODE].filter(Boolean);
+    const codes = [v.DR_ACC_CODE, v.CR_ACC_CODE, v.ADV_ADJ > 0 ? v.ADV_ACC_CODE : null, v.EXP_ACC_CODE,
+      v.SAL_ADV_ADJ > 0 ? v.SAL_ADV_AC : null].filter(Boolean);
     const found = await qc(db, "SELECT AC_CODE FROM ac_list WHERE AC_CODE IN (?)", [codes]);
     const miss = codes.filter((x) => !found.some((f) => f.AC_CODE === x));
     if (miss.length) throw fail(400, `Account ${miss.join(", ")} is not in the chart of accounts`);
@@ -546,6 +593,7 @@ module.exports = function (connection) {
       if (v.EXP_AMT > 0) pay.push([v.EXP_ACC_CODE, v.EXP_AMT, "D", n1]);      // not yet provided → expense
     }
     if (v.ADV_ADJ > 0) pay.push([v.ADV_ACC_CODE, v.ADV_ADJ, "C", n1]);
+    if (v.SAL_ADV_ADJ > 0) pay.push([v.SAL_ADV_AC, v.SAL_ADV_ADJ, "C", n1]);   // salary advance recovered
     if (v.NET_PAY > 0) pay.push([payCrAcc(v), v.NET_PAY, "C", n1]);
     if (v.LS_TYPE !== "A" && v.CLR_AMT > 0) {                                // provision a/c Dr balance cleared
       clr.push([v.EXP_ACC_CODE, v.CLR_AMT, "D", clrNarr]);
@@ -568,9 +616,9 @@ module.exports = function (connection) {
   // a saved row as voucher values (numbers; vouchers saved before the split: all to provision)
   const normRow = (r) => {
     const v = { ...r };
-    ["DAYS", "AMOUNT", "ADV_ADJ", "NET_PAY", "PROV_AMT", "EXP_AMT", "CLR_AMT"].forEach((k) => { v[k] = r[k] == null ? null : r2(r[k]); });
+    ["DAYS", "AMOUNT", "ADV_ADJ", "NET_PAY", "PROV_AMT", "EXP_AMT", "CLR_AMT", "SAL_ADV_ADJ"].forEach((k) => { v[k] = r[k] == null ? null : r2(r[k]); });
     if (v.LS_TYPE !== "A" && v.PROV_AMT == null) { v.PROV_AMT = v.AMOUNT; v.EXP_AMT = 0; }
-    v.CLR_AMT = v.CLR_AMT || 0; v.ADV_ADJ = v.ADV_ADJ || 0;
+    v.CLR_AMT = v.CLR_AMT || 0; v.ADV_ADJ = v.ADV_ADJ || 0; v.SAL_ADV_ADJ = v.SAL_ADV_ADJ || 0;
     return v;
   };
 
@@ -580,7 +628,8 @@ module.exports = function (connection) {
   };
 
   const COLS = ["LS_DT", "EMP_CODE", "LS_TYPE", "LEAVE_NO", "DAYS", "BASIC_SAL", "DAILY_RATE", "AMOUNT", "ADV_ADJ", "NET_PAY",
-    "DR_ACC_CODE", "CR_ACC_CODE", "ADV_ACC_CODE", "PAY_REF", "NARRATION", "PROV_AMT", "EXP_AMT", "EXP_ACC_CODE", "CLR_AMT", "CHQ_DATE"];
+    "DR_ACC_CODE", "CR_ACC_CODE", "ADV_ACC_CODE", "PAY_REF", "NARRATION", "PROV_AMT", "EXP_AMT", "EXP_ACC_CODE", "CLR_AMT", "CHQ_DATE",
+    "SAL_ADV_ADJ", "SAL_ADV_AC"];
 
   // ---------------------------------------------------------------- add
   router.post("/leave-sal-pay", async (req, res) => {
@@ -661,8 +710,9 @@ module.exports = function (connection) {
             const v = readBody({ ...cur, LS_DT: cur.LS_DT_S, CHQ_DATE: cur.CHQ_DATE_S });
             const c = await validate(db, v, cur);
             v.LS_NO = no;
-            await qc(db, `UPDATE leave_sal_pay SET DR_ACC_CODE = ?, PROV_AMT = ?, EXP_AMT = ?, EXP_ACC_CODE = ?, CLR_AMT = ? WHERE LS_NO = ?`,
-              [v.DR_ACC_CODE, v.PROV_AMT, v.EXP_AMT, v.EXP_ACC_CODE, v.CLR_AMT, no]);
+            await qc(db, `UPDATE leave_sal_pay SET DR_ACC_CODE = ?, PROV_AMT = ?, EXP_AMT = ?, EXP_ACC_CODE = ?, CLR_AMT = ?,
+                                 SAL_ADV_ADJ = ?, SAL_ADV_AC = ?, NET_PAY = ? WHERE LS_NO = ?`,
+              [v.DR_ACC_CODE, v.PROV_AMT, v.EXP_AMT, v.EXP_ACC_CODE, v.CLR_AMT, v.SAL_ADV_ADJ, v.SAL_ADV_AC, v.NET_PAY, no]);
             await unpost(db, no);                                      // a posting from before approvals existed
             const w = await narrWidths(db);
             const e = entryOf(v, c.emp.EMP_NAME, w);
