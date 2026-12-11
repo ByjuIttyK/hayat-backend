@@ -918,6 +918,26 @@ module.exports = function (connection) {
     } catch (e) { fail(res, e); }
   });
 
+    // ── Paid To list (F9 on the Paid To cell): suppliers + acc_mst REPORT_LN 201 ──
+  router.get("/paidto-lov", async (req, res) => {
+    try {
+      const [rows] = await connection.promise().query(
+        `SELECT 'S' AS SRC, TRIM(s.SUP_CODE) AS CODE, TRIM(s.SUP_NAME) AS NAME
+           FROM sup_mst s
+          WHERE TRIM(COALESCE(s.SUP_NAME, '')) <> ''
+         UNION ALL
+         SELECT 'A' AS SRC, TRIM(a.ACC_CODE) AS CODE, TRIM(a.ACC_HEAD) AS NAME
+           FROM acc_mst a
+          WHERE a.REPORT_LN = 201
+            AND TRIM(COALESCE(a.ACC_HEAD, '')) <> ''
+         ORDER BY NAME`
+      );
+      res.json(rows);
+    } catch (err) {
+      console.warn("paidto-lov error:", err.message);
+      res.status(500).json({ message: err.sqlMessage || err.message });
+    }
+  });
   router.planPosting = planPosting; // exposed for tests
   return router;
 };
