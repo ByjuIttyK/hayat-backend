@@ -8030,3 +8030,6 @@ app.use("/api", authMiddleware, require("./routes/bankStPrintApi")(connection));
 app.use("/api", authMiddleware, require("./routes/fabDoList")(connection));
 //
 app.use("/api", require("./routes/fabInvQuotApi")(connection));
+//
+const expForecastRoutes = require('./routes/expForecastRoutes');
+app.use('/api', expForecastRoutes(connection));
