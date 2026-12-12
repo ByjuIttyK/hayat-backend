@@ -20,11 +20,17 @@
 //   Cr  Non-Stock Purchase A/c ....... Taxable Amount (gross − discount)
 //         — the Dr a/c of each PJV line, else the PJV's Dr.Code, else 122-001-1-001
 //   Cr  VAT A/c 142-004-0-001 ........ VAT Amount
+//
+// Settlement (adj_dtl — the return settles its PJV, like a P.V. payment does):
+//   SOURCE_TYPE '11' / SOURCE_DOC = return no, SOURCE_DATE = return date, ACC_CODE = supplier
+//   STLD_TYPE   '07' / STLD_DOC   = PJV no,    STLD_DATE   = PJV date,    STLD_AMT = Net Amount
 
 const express = require("express");
 
 // ── Settings ────────────────────────────────────────────────────────────────
-const PRET_TRAN_TYPE = "11";               // Purchase Return [Non-Stock] in tran_acc
+const PRET_TRAN_TYPE = "11";               // Purchase Return [Non-Stock] in tran_acc (also adj_dtl SOURCE_TYPE)
+const PJV_STLD_TYPE = "07";                // adj_dtl STLD_TYPE of a purchase (PJV)
+const ADJ_DBCR = "D";                      // supplier side debited — same as a P.V. payment's adj_dtl row
 const NO_PREFIX = "RNS";                   // RNS + 7 digits = 10 chars (tran_acc.VCHR_NO limit)
 const NO_DIGITS = 10 - NO_PREFIX.length;
 const DEFAULT_PUR_AC = "122-001-1-001";    // Non-Stock Purchase A/c
@@ -279,6 +285,11 @@ module.exports = function (connection) {
       const narration1 = `Inv ${s(pjv.hdr.INV_NO)} ${dmy(pjv.hdr.INV_DATE)}`.trim();
       await postGl(conn, pretNo, pretDate, gl, narration, narration1, user);
 
+      // adj_dtl — the return settles the PJV by its net amount
+      await postAdj(conn, {
+        pretNo, pretDate, supCode, pjvNo, pjvDate: pjv.hdr.PJV_DATE || null, netAmt: tot.net,
+      });
+
       await conn.commit();
       res.json({
         ok: true, PRET_NO: pretNo, totals: tot,
@@ -311,6 +322,26 @@ module.exports = function (connection) {
          NARRATION1, NARRATION2, USERNAME, TRANS_DATE, TRANS_TIME) VALUES ?`,
       [gl.map((g, i) => [PRET_TRAN_TYPE, vchrNo, String(i + 1), date, g.ac, g.dc, g.amt,
         s(narration1).slice(0, 80), s(narration2).slice(0, 80) || null, user, now, hhmmss])]);
+  }
+
+  /**
+   * adj_dtl settlement row of a return (one row: return → PJV). Removes what the
+   * return settled before, so an EDIT replaces it instead of adding a second row.
+   */
+  async function clearAdj(conn, pretNo) {
+    await conn.query(`DELETE FROM adj_dtl WHERE SOURCE_TYPE = ? AND SOURCE_DOC = ?`, [PRET_TRAN_TYPE, pretNo]);
+  }
+  async function postAdj(conn, { pretNo, pretDate, supCode, pjvNo, pjvDate, netAmt }) {
+    await clearAdj(conn, pretNo);
+    const amt = r2(netAmt);
+    if (amt <= 0) return;
+    const [per] = await conn.query(`SELECT MAIN_SR_NO FROM ac_period LIMIT 1`);
+    await conn.query(
+      `INSERT INTO adj_dtl (SOURCE_DOC, SOURCE_TYPE, SOURCE_DATE, ACC_CODE,
+         STLD_DOC, STLD_TYPE, STLD_DATE, STLD_AMT, STLD_DBCR, MAIN_SR_NO)
+       VALUES (?,?,?,?,?,?,?,?,?,?)`,
+      [pretNo, PRET_TRAN_TYPE, pretDate, supCode,
+        pjvNo, PJV_STLD_TYPE, pjvDate, amt, ADJ_DBCR, per[0]?.MAIN_SR_NO ?? null]);
   }
 
   // ── Posted G/L lines ─────────────────────────────────────────────────────
@@ -366,7 +397,7 @@ module.exports = function (connection) {
     } catch (e) { console.error("pretns-list", e); res.status(500).json({ message: e.message }); }
   });
 
-  // ── Delete a return (header, lines and its G/L) ──────────────────────────
+  // ── Delete a return (header, lines, its G/L and adj_dtl) ─────────────────
   // The PJV balance comes back automatically: balances are summed from pret_ns_items.
   // A closed period still stops it through the tran_acc triggers.
   router.delete("/pretns/:pretNo", async (req, res) => {
@@ -378,6 +409,7 @@ module.exports = function (connection) {
       const [ex] = await conn.query(`SELECT PRET_NO FROM pret_ns_hdr WHERE PRET_NO = ? FOR UPDATE`, [pretNo]);
       if (!ex.length) throw new UserError(`Purchase Return ${pretNo} not found.`);
       await conn.query(`DELETE FROM tran_acc WHERE TRAN_TYPE = ? AND VCHR_NO = ?`, [PRET_TRAN_TYPE, pretNo]);
+      await clearAdj(conn, pretNo);              // the PJV's settled amount goes back too
       await conn.query(`DELETE FROM pret_ns_items WHERE PRET_NO = ?`, [pretNo]);
       await conn.query(`DELETE FROM pret_ns_hdr WHERE PRET_NO = ?`, [pretNo]);
       await conn.commit();
