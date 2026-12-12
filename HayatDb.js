@@ -8040,3 +8040,5 @@ app.use("/api", pretNsApi(connection));
 const lpoEmailApi = require("./routes/lpoEmailApi");
 app.use("/api", lpoEmailApi(connection));
 //
+const jobSretApi = require("./routes/jobSretApi");
+app.use("/api", jobSretApi(connection));
