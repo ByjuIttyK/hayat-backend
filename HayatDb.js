@@ -8042,3 +8042,6 @@ app.use("/api", lpoEmailApi(connection));
 //
 const jobSretApi = require("./routes/jobSretApi");
 app.use("/api", jobSretApi(connection));
+//
+const cusCfDaysApi = require("./routes/cusCfDaysApi");
+app.use("/api", cusCfDaysApi(connection));

@@ -171,8 +171,14 @@ module.exports = function (connection) {
           WHERE r.PRET_NO = ?`, [s(req.params.pretNo)]);
       if (!h.length) return res.status(404).json({ message: `Purchase Return ${req.params.pretNo} not found` });
       const [items] = await db.query(
-        `SELECT * FROM pret_ns_items WHERE PRET_NO = ? ORDER BY CAST(SR_NO AS UNSIGNED)`, [s(req.params.pretNo)]);
-      res.json({ hdr: h[0], items });
+        `SELECT r.*, i.UNIT_COST AS PJV_COST
+           FROM pret_ns_items r
+           LEFT JOIN purchase_items_ns i ON i.PJV_NO = ? AND i.SR_NO = r.PJV_SR_NO
+          WHERE r.PRET_NO = ?
+          ORDER BY CAST(r.SR_NO AS UNSIGNED)`, [s(h[0].PJV_NO), s(req.params.pretNo)]);
+      // RATE_EDIT 'Y' when any saved rate differs from the PJV cost — the screen turns its Edit Rate toggle on
+      const rateEdited = items.some((it) => it.PJV_COST !== null && Math.abs(num(it.UNIT_COST) - num(it.PJV_COST)) > 0.0005);
+      res.json({ hdr: { ...h[0], RATE_EDIT: rateEdited ? "Y" : "N" }, items });
     } catch (e) { console.error("pretns get", e); res.status(500).json({ message: e.message }); }
   });
 
@@ -191,6 +197,8 @@ module.exports = function (connection) {
       if (!pjvNo) throw new UserError("PJV No is required.");
       if (!supCode) throw new UserError("Supplier is required.");
       const wanted = (Array.isArray(items) ? items : []).filter((it) => num(it.QTY) > 0);
+      // Edit Rate toggle on the screen: take the keyed rate; off: the PJV cost
+      const rateEdit = s(hdr.RATE_EDIT).toUpperCase() === "Y";
       if (!wanted.length) throw new UserError("Enter a return qty on at least one line.");
 
       conn = await db.getConnection();
@@ -215,7 +223,7 @@ module.exports = function (connection) {
         throw new UserError(`Return Date can't be before the PJV date (${dmy(pjv.hdr.PJV_DATE)}).`);
       }
 
-      // Lines — cost, discount, VAT % and a/c always come from the PJV, not the screen.
+      // Lines — discount, VAT % and a/c always come from the PJV; the rate too, unless Edit Rate is on.
       const src = new Map(pjv.items.map((it) => [it.PJV_SR_NO, it]));
       const seen = new Set();
       const lines = wanted.map((it, i) => {
@@ -230,8 +238,16 @@ module.exports = function (connection) {
             `PJV line ${key} (${p.SUP_ITEM_DESC.slice(0, 40)}): return qty ${qty} is more than the balance ${p.BAL_QTY}` +
             (p.RETURNED_QTY > 0 ? ` (${p.RETURNED_QTY} already returned).` : "."));
         }
-        const m = calcLine(qty, p.UNIT_COST, p.DISC_UNIT, p.VAT_PERC);
-        return { p, qty, sr: String(i + 1), ...m };
+        let cost = p.UNIT_COST;
+        if (rateEdit) {
+          cost = Number(it.UNIT_COST);
+          if (!Number.isFinite(cost) || cost <= 0) {
+            throw new UserError(`PJV line ${key} (${p.SUP_ITEM_DESC.slice(0, 40)}): enter a rate above zero.`);
+          }
+          cost = r3(cost);
+        }
+        const m = calcLine(qty, cost, p.DISC_UNIT, p.VAT_PERC);
+        return { p, qty, cost, sr: String(i + 1), ...m };
       });
 
       const sum = (k) => r2(lines.reduce((t, l) => t + l[k], 0));
@@ -272,7 +288,7 @@ module.exports = function (connection) {
          VALUES ?`,
         [lines.map((l) => [pretNo, l.sr, l.p.PJV_SR_NO, l.p.JOB_NO || null, l.p.PANEL_NO || null, l.p.LOC_CODE || null,
           l.p.ITEM_CODE || null, l.p.PART_NO || null, l.p.SUP_ITEM_DESC || null, l.qty, l.p.ITEM_UNIT || null,
-          l.p.UNIT_COST, l.p.DR_CODE, l.gross, l.disc, l.p.VAT_PERC, l.vat, l.amount])]);
+          l.cost, l.p.DR_CODE, l.gross, l.disc, l.p.VAT_PERC, l.vat, l.amount])]);
 
       // G/L — replace whatever this voucher posted before.
       const crByAc = new Map();
