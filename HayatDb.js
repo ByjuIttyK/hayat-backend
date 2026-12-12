@@ -8033,3 +8033,6 @@ app.use("/api", require("./routes/fabInvQuotApi")(connection));
 //
 const expForecastRoutes = require('./routes/expForecastRoutes');
 app.use('/api', expForecastRoutes(connection));
+//
+const pretNsApi = require("./routes/pretNsApi");
+   app.use("/api", pretNsApi(connection));
