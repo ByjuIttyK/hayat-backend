@@ -8035,4 +8035,8 @@ const expForecastRoutes = require('./routes/expForecastRoutes');
 app.use('/api', expForecastRoutes(connection));
 //
 const pretNsApi = require("./routes/pretNsApi");
-   app.use("/api", pretNsApi(connection));
+app.use("/api", pretNsApi(connection));
+//
+const lpoEmailApi = require("./routes/lpoEmailApi");
+app.use("/api", lpoEmailApi(connection));
+//
