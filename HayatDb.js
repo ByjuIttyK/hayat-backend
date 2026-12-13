@@ -8045,3 +8045,5 @@ app.use("/api", jobSretApi(connection));
 //
 const cusCfDaysApi = require("./routes/cusCfDaysApi");
 app.use("/api", cusCfDaysApi(connection));
+//
+app.use("/api", require("./routes/cusAvgPayApi")(connection));
