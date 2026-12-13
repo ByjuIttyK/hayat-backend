@@ -11,7 +11,8 @@
                 adjusted) — shown as information, not proposed.
         taken : invoices already in another Draft/Approved proposal.
    GET  /api/pay-prop/list                       proposals, newest first
-   GET  /api/pay-prop/:no                        header + lines
+   GET  /api/pay-prop/:no                        header + lines; CUR_BAL = outstanding now
+                                                 (a line is settled once CUR_BAL <= INV_BAL - PAY_AMT)
    POST /api/pay-prop/save    { PROP_NO|null, PROP_DATE, PAY_BY_DATE, DUE_BASIS, REMARKS, lines:[…] }
         Draft only. New proposal gets MAX(PROP_NO)+1.
    POST /api/pay-prop/:no/status  { status: "A" | "D" | "P" | "X" }
@@ -105,12 +106,19 @@ module.exports = function (connection) {
       const lines = await q(
         `SELECT d.LINE_NO, d.SUP_CODE, s.SUP_NAME, d.VCHR_NO, d.TRAN_TYPE,
                 DATE_FORMAT(d.INV_DATE,'%Y-%m-%d') AS INV_DATE, DATE_FORMAT(d.DUE_DATE,'%Y-%m-%d') AS DUE_DATE,
-                d.INV_BAL, d.PAY_AMT, d.LINE_NOTE
-           FROM pay_prop_dtl d LEFT JOIN sup_mst s ON s.SUP_CODE = d.SUP_CODE
-          WHERE d.PROP_NO = ? ORDER BY s.SUP_NAME, d.INV_DATE, d.VCHR_NO`, [no]);
+                d.INV_BAL, d.PAY_AMT, d.LINE_NOTE, COALESCE(u.CUR_BAL, 0) AS CUR_BAL
+           FROM pay_prop_dtl d
+           LEFT JOIN sup_mst s ON s.SUP_CODE = d.SUP_CODE
+           LEFT JOIN (SELECT v.Acc_code, v.Vchr_no, v.Tran_type, SUM(v.Cr_amt) - SUM(v.Dr_amt) AS CUR_BAL
+                        FROM v_sup_unpaid_inv v
+                       WHERE v.Acc_code IN (SELECT SUP_CODE FROM pay_prop_dtl WHERE PROP_NO = ?)
+                       GROUP BY v.Acc_code, v.Vchr_no, v.Tran_type) u
+                  ON u.Acc_code = d.SUP_CODE AND u.Vchr_no = d.VCHR_NO AND u.Tran_type = d.TRAN_TYPE
+          WHERE d.PROP_NO = ? ORDER BY s.SUP_NAME, d.INV_DATE, d.VCHR_NO`, [no, no]);
       res.json({ hdr: { ...hdr, TOTAL_AMT: Number(hdr.TOTAL_AMT) },
         lines: lines.map((l) => ({ ...l, VCHR_NO: String(l.VCHR_NO), TRAN_TYPE: String(l.TRAN_TYPE),
-          INV_BAL: Number(l.INV_BAL), PAY_AMT: Number(l.PAY_AMT) })) });
+          INV_BAL: Number(l.INV_BAL), PAY_AMT: Number(l.PAY_AMT),
+          CUR_BAL: Math.round(Number(l.CUR_BAL) * 100) / 100 })) });
     } catch (err) { fail(res, "pay-prop/get:", err); }
   });
 

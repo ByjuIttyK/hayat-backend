@@ -8039,3 +8039,8 @@ app.use("/api", require("./routes/cusAvgPayApi")(connection));
 app.use("/api", require("./routes/supCfDaysApi")(connection));
 //
 app.use("/api", require("./routes/budgetVsActualApi")(connection));
+//
+app.use("/api", require("./routes/payPropApi")(connection));
+//
+app.use("/api", require("./routes/collFollowupApi")(connection));
+//
