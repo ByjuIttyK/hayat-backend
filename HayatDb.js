@@ -1351,28 +1351,16 @@ app.get("/api/cmpdetails", function (req, res) {
 });
 
 app.get("/api/SupAgeingInv", function (req, res) {
-  const as_at_date = req.query.as_at_date ||
-    new Date().toISOString().split('T')[0];
-  // const p_sman = req.query.p_sman ? req.query.p_sman.trim().toUpperCase() : null;
+  const as_at_date = req.query.as_at_date || new Date().toISOString().split("T")[0];
   const p_cus = req.query.p_cus ? req.query.p_cus.trim().toUpperCase() : null;
 
-  console.log("SupAgeingInv", { as_at_date, p_cus });
-
-  connection.query(
-    "CALL SP_SUP_AGEING_INV(?, ?)",
-    [as_at_date, p_cus],
-    function (err, results) {
-      if (err) {
-        console.error("Error executing query:", err);
-        return res.status(500).send("Error executing query.");
-      }
-
-      console.log("Query results:", results);
-
-      // SP results come in results[0]
-      res.json(results[0]);
+  connection.query("CALL SP_SUP_AGEING_INV(?, ?)", [as_at_date, p_cus], function (err, results) {
+    if (err) {
+      console.error("SP_SUP_AGEING_INV:", err);
+      return res.status(500).json({ message: err.sqlMessage || err.message });
     }
-  );
+    res.json(results[0]);
+  });
 });
 
 app.get("/api/CusAgeingInv", function (req, res) {
@@ -8047,3 +8035,6 @@ const cusCfDaysApi = require("./routes/cusCfDaysApi");
 app.use("/api", cusCfDaysApi(connection));
 //
 app.use("/api", require("./routes/cusAvgPayApi")(connection));
+//
+app.use("/api", require("./routes/supCfDaysApi")(connection));
+//
