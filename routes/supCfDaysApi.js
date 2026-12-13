@@ -7,6 +7,7 @@
    POST /api/save-sup-cfdays   {rows:[{SUP_CODE, CASHFLOW_CRDAYS}]}   saves sup_mst.CASHFLOW_CRDAYS
    GET  /api/sup-avg-pay?as_on=&months=     Avg Payment Days per supplier
    GET  /api/sup-avg-pay/:acc?as_on=&months=   PV settlement lines behind it
+   GET  /api/sup-ageing/ledger-bal?as_at_date=&p_cus=   G/L balance per supplier (Supplier Ageing variance)
 
    Purchase invoices = tran_acc TRAN_TYPE '07' credited to the supplier.
    Avg Payment Days, from adj_dtl:
@@ -98,6 +99,31 @@ module.exports = function (connection) {
         } finally { conn.release(); }
       })();
     });
+  });
+
+  /* ── Ledger balance per supplier as on a date (for the ageing variance) ──
+     GET /api/sup-ageing/ledger-bal?as_at_date=YYYY-MM-DD[&p_cus=CODE]
+     LEDGER_BAL = Cr − Dr from tran_acc up to the date: positive = owed to the supplier,
+     the same sign as SP_SUP_AGEING_INV's Total_Balance. Zero balances are left out. */
+  router.get("/sup-ageing/ledger-bal", async (req, res) => {
+    const asOn = /^\d{4}-\d{2}-\d{2}$/.test(req.query.as_at_date || "")
+      ? req.query.as_at_date : new Date().toISOString().slice(0, 10);
+    const cus = req.query.p_cus ? String(req.query.p_cus).trim().toUpperCase() : null;
+    try {
+      const rows = await q(
+        `SELECT t.ACC_CODE, s.SUP_NAME,
+                ROUND(SUM(CASE WHEN t.DB_CR = 'C' THEN t.AMOUNT ELSE -t.AMOUNT END), 2) AS LEDGER_BAL
+           FROM tran_acc t
+           JOIN sup_mst s ON s.SUP_CODE = t.ACC_CODE
+          WHERE t.DATTE <= ? AND (? IS NULL OR t.ACC_CODE = ?)
+          GROUP BY t.ACC_CODE, s.SUP_NAME
+         HAVING ABS(LEDGER_BAL) >= 0.005`,
+        [asOn, cus, cus]);
+      res.json(rows.map((r) => ({ ...r, LEDGER_BAL: Number(r.LEDGER_BAL) })));
+    } catch (err) {
+      console.error("sup-ageing/ledger-bal:", err);
+      res.status(500).json({ message: err.message });
+    }
   });
 
   /* ── Avg Payment Days ───────────────────────────────────────────── */
