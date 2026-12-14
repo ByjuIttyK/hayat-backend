@@ -172,7 +172,9 @@ module.exports = function (connection) {
   });
 
   // Save — body: { mode: 'ADD'|'EDIT', consNo, consDate (yyyy-mm-dd), cusCode, viewMode, remarks, invNos[],
-  //                descs[]: { invNo, srNo, descr } — edited line descriptions }
+  //                descs[]: { invNo, srNo, descr } — edited line descriptions,
+//                delKeys: JSON string '["<invNo>|<srNo>", …]' — lines deleted from this consolidated invoice }
+// Needs: ALTER TABLE cons_inv_hdr ADD COLUMN DEL_KEYS TEXT NULL;
   router.post("/save-consinv", async (req, res) => {
     const { mode, consDate, cusCode, viewMode, remarks } = req.body || {};
     const invNos = Array.isArray(req.body?.invNos) ? req.body.invNos.map(String) : [];
@@ -184,6 +186,13 @@ module.exports = function (connection) {
     const descs = (Array.isArray(req.body?.descs) ? req.body.descs : [])
       .map((d) => ({ invNo: String(d?.invNo ?? ""), srNo: String(d?.srNo ?? ""), descr: String(d?.descr ?? "") }))
       .filter((d) => d.invNo && d.srNo && invSet.has(d.invNo));
+
+    // Deleted lines: keys "<invNo>|<srNo>" of the ticked invoices only
+    let delRaw = req.body?.delKeys;
+    if (typeof delRaw === "string") { try { delRaw = JSON.parse(delRaw); } catch { delRaw = []; } }
+    const delKeys = Array.from(new Set((Array.isArray(delRaw) ? delRaw : []).map(String)))
+      .filter((k) => { const i = k.indexOf("|"); return i > 0 && i < k.length - 1 && invSet.has(k.slice(0, i)); });
+    const delPairs = delKeys.map((k) => { const i = k.indexOf("|"); return [k.slice(0, i), k.slice(i + 1)]; });
 
     let conn;
     try {
@@ -203,10 +212,32 @@ module.exports = function (connection) {
         const bad = invNos.filter((x) => !ok.has(x));
         return res.status(400).json({ error: `Not invoices of this customer: ${bad.join(", ")}` });
       }
-      const tot = chk.reduce(
-        (a, r) => ({ t: a.t + Number(r.t), v: a.v + Number(r.v), n: a.n + Number(r.n) }),
-        { t: 0, v: 0, n: 0 }
-      );
+      // Amount of the deleted lines, per invoice
+      const delAmt = {};
+      if (delPairs.length) {
+        const [dr] = await conn.query(
+          `SELECT ${C.invNo} AS invNo, SUM(ROUND(${LINE_TAXABLE}, 2)) AS amt
+             FROM ${C.dtl}
+            WHERE (${C.invNo}, ${C.dSrNo}) IN (?)
+            GROUP BY ${C.invNo}`,
+          [delPairs]
+        );
+        dr.forEach((r) => { delAmt[String(r.invNo)] = Number(r.amt || 0); });
+      }
+      // Totals after deleted lines: taxable less the deleted amount, VAT reduced in the
+      // same proportion (same rule as the screen and printout); untouched invoices as invoiced
+      const r2 = (x) => Math.round((Number(x || 0) + Number.EPSILON) * 100) / 100;
+      const tot = chk.reduce((a, r) => {
+        const t0 = Number(r.t), v0 = Number(r.v), n0 = Number(r.n);
+        const d = delAmt[String(r.invNo)] || 0;
+        if (!d) return { t: a.t + t0, v: a.v + v0, n: a.n + n0 };
+        const t = r2(t0 - d);
+        const v = t0 ? r2((v0 * t) / t0) : 0;
+        const n = r2(n0 - (t0 - t) - (v0 - v));
+        return { t: a.t + t, v: a.v + v, n: a.n + n };
+      }, { t: 0, v: 0, n: 0 });
+      tot.t = r2(tot.t); tot.v = r2(tot.v); tot.n = r2(tot.n);
+      const delJson = delKeys.length ? JSON.stringify(delKeys) : null;
 
       let consNo = Number(req.body.consNo || 0);
 
@@ -220,17 +251,17 @@ module.exports = function (connection) {
             consNo = m.nxt;
             await conn.query(
               `INSERT INTO cons_inv_hdr
-                 (CONS_NO, CONS_DATE, CUS_CODE, VIEW_MODE, REMARKS, TOT_TAXABLE, TOT_VAT, TOT_NET, CREATED_BY, CREATED_ON)
-               VALUES (?,?,?,?,?,?,?,?,?,NOW())`,
-              [consNo, consDate, cusCode, viewMode === "M" ? "M" : "D", remarks || null, tot.t, tot.v, tot.n, user]
+                 (CONS_NO, CONS_DATE, CUS_CODE, VIEW_MODE, REMARKS, TOT_TAXABLE, TOT_VAT, TOT_NET, DEL_KEYS, CREATED_BY, CREATED_ON)
+               VALUES (?,?,?,?,?,?,?,?,?,?,NOW())`,
+              [consNo, consDate, cusCode, viewMode === "M" ? "M" : "D", remarks || null, tot.t, tot.v, tot.n, delJson, user]
             );
           } else {
             const [u] = await conn.query(
               `UPDATE cons_inv_hdr
                   SET CONS_DATE=?, CUS_CODE=?, VIEW_MODE=?, REMARKS=?, TOT_TAXABLE=?, TOT_VAT=?, TOT_NET=?,
-                      LAST_EDITED_BY=?, LAST_EDITED_ON=NOW()
+                      DEL_KEYS=?, LAST_EDITED_BY=?, LAST_EDITED_ON=NOW()
                 WHERE CONS_NO=?`,
-              [consDate, cusCode, viewMode === "M" ? "M" : "D", remarks || null, tot.t, tot.v, tot.n, user, consNo]
+              [consDate, cusCode, viewMode === "M" ? "M" : "D", remarks || null, tot.t, tot.v, tot.n, delJson, user, consNo]
             );
             if (!u.affectedRows) throw Object.assign(new Error("Combined invoice not found"), { http: 404 });
             await conn.query(`DELETE FROM cons_inv_dtl WHERE CONS_NO = ?`, [consNo]);
