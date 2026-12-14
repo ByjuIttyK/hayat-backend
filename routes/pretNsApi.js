@@ -20,6 +20,13 @@
 //   Cr  Non-Stock Purchase A/c ....... Taxable Amount (gross − discount)
 //         — the Dr a/c of each PJV line, else the PJV's Dr.Code, else 122-001-1-001
 //   Cr  VAT A/c 142-004-0-001 ........ VAT Amount
+//   Round Off (header, ±MAX_ROUND_OFF): added to the supplier debit;
+//     + → Cr Round Off A/c, − → Dr Round Off A/c
+//
+// Line discount: from the PJV, unless the line comes with DISC_EDIT 'Y' — then its
+// DISCOUNT (amount) is saved as keyed, between 0 and the line gross.
+//
+// Needs:  ALTER TABLE pret_ns_hdr ADD COLUMN ROUND_OFF DECIMAL(12,2) NOT NULL DEFAULT 0 AFTER VAT_AMOUNT;
 //
 // Settlement (adj_dtl — the return settles its PJV, like a P.V. payment does):
 //   SOURCE_TYPE '11' / SOURCE_DOC = return no, SOURCE_DATE = return date, ACC_CODE = supplier
@@ -35,6 +42,8 @@ const NO_PREFIX = "RNS";                   // RNS + 7 digits = 10 chars (tran_ac
 const NO_DIGITS = 10 - NO_PREFIX.length;
 const DEFAULT_PUR_AC = "122-001-1-001";    // Non-Stock Purchase A/c
 const VAT_AC = "142-004-0-001";            // VAT A/c
+const ROUND_OFF_AC = "6125";               // Purchase round off A/c (keep the same in hooks/usePurRetNs.ts)
+const MAX_ROUND_OFF = 1;                   // Round Off may move the net by at most this much, either way
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
@@ -45,10 +54,13 @@ const dmy = (iso) => { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(s(iso)); return
 
 class UserError extends Error { constructor(msg) { super(msg); this.status = 400; } }
 
-/** One line's money, rounded the same way on screen and here. */
-function calcLine(qty, cost, discUnit, vatPerc) {
+/** One line's money, rounded the same way on screen and here.
+ *  discAmt (keyed discount) replaces qty × discUnit when given; never above the gross. */
+function calcLine(qty, cost, discUnit, vatPerc, discAmt) {
   const gross = r2(qty * cost);
-  const disc = r2(qty * discUnit);
+  const disc = discAmt !== undefined && discAmt !== null
+    ? Math.min(r2(Math.max(0, num(discAmt))), gross)
+    : r2(qty * discUnit);
   const taxable = r2(gross - disc);
   const vat = r2(taxable * vatPerc / 100);
   return { gross, disc, taxable, vat, amount: r2(taxable + vat) };
@@ -165,7 +177,7 @@ module.exports = function (connection) {
       const [h] = await db.query(
         `SELECT r.PRET_NO, DATE_FORMAT(r.PRET_DATE,'%Y-%m-%d') AS PRET_DATE, r.SUP_CODE, s.SUP_NAME,
                 r.PJV_NO, r.INV_NO, DATE_FORMAT(r.INV_DATE,'%Y-%m-%d') AS INV_DATE, r.NARRATION,
-                r.GROSS_AMT, r.DISCOUNT, r.TAXABLE_AMT, r.VAT_AMOUNT, r.NET_AMOUNT, r.CAN_CEL
+                r.GROSS_AMT, r.DISCOUNT, r.TAXABLE_AMT, r.VAT_AMOUNT, r.ROUND_OFF, r.NET_AMOUNT, r.CAN_CEL
            FROM pret_ns_hdr r
            LEFT JOIN sup_mst s ON s.SUP_CODE = r.SUP_CODE
           WHERE r.PRET_NO = ?`, [s(req.params.pretNo)]);
@@ -200,6 +212,9 @@ module.exports = function (connection) {
       // Edit Rate toggle on the screen: take the keyed rate; off: the PJV cost
       const rateEdit = s(hdr.RATE_EDIT).toUpperCase() === "Y";
       if (!wanted.length) throw new UserError("Enter a return qty on at least one line.");
+      const roundOff = r2(hdr.ROUND_OFF);
+      if (Math.abs(roundOff) > MAX_ROUND_OFF) throw new UserError(`Round Off can't be more than ${MAX_ROUND_OFF.toFixed(2)} either way.`);
+      if (roundOff !== 0 && !ROUND_OFF_AC) throw new UserError("The Round Off A/c is not set up — ask the administrator.");
 
       conn = await db.getConnection();
       await conn.beginTransaction();
@@ -223,7 +238,8 @@ module.exports = function (connection) {
         throw new UserError(`Return Date can't be before the PJV date (${dmy(pjv.hdr.PJV_DATE)}).`);
       }
 
-      // Lines — discount, VAT % and a/c always come from the PJV; the rate too, unless Edit Rate is on.
+      // Lines — VAT % and a/c always come from the PJV; the rate too, unless Edit Rate is on;
+      // the discount too, unless the line was sent with DISC_EDIT 'Y'.
       const src = new Map(pjv.items.map((it) => [it.PJV_SR_NO, it]));
       const seen = new Set();
       const lines = wanted.map((it, i) => {
@@ -246,13 +262,26 @@ module.exports = function (connection) {
           }
           cost = r3(cost);
         }
-        const m = calcLine(qty, cost, p.DISC_UNIT, p.VAT_PERC);
+        let discAmt;
+        if (s(it.DISC_EDIT).toUpperCase() === "Y") {
+          discAmt = Number(it.DISCOUNT);
+          const gross = r2(qty * cost);
+          if (!Number.isFinite(discAmt) || discAmt < 0) {
+            throw new UserError(`PJV line ${key} (${p.SUP_ITEM_DESC.slice(0, 40)}): discount can't be negative.`);
+          }
+          discAmt = r2(discAmt);
+          if (discAmt > gross + 0.005) {
+            throw new UserError(`PJV line ${key} (${p.SUP_ITEM_DESC.slice(0, 40)}): discount ${discAmt.toFixed(2)} is more than the gross ${gross.toFixed(2)}.`);
+          }
+        }
+        const m = calcLine(qty, cost, p.DISC_UNIT, p.VAT_PERC, discAmt);
         return { p, qty, cost, sr: String(i + 1), ...m };
       });
 
       const sum = (k) => r2(lines.reduce((t, l) => t + l[k], 0));
       const tot = { gross: sum("gross"), disc: sum("disc"), taxable: sum("taxable"), vat: sum("vat") };
-      tot.net = r2(tot.taxable + tot.vat);
+      tot.roundOff = roundOff;
+      tot.net = r2(tot.taxable + tot.vat + roundOff);   // what the supplier is debited with
       const invDate = pjv.hdr.INV_DATE || null;
 
       // Header
@@ -262,10 +291,10 @@ module.exports = function (connection) {
           try {
             await conn.query(
               `INSERT INTO pret_ns_hdr (PRET_NO, PRET_DATE, SUP_CODE, PJV_NO, INV_NO, INV_DATE, NARRATION,
-                 GROSS_AMT, DISCOUNT, TAXABLE_AMT, VAT_AMOUNT, NET_AMOUNT, CAN_CEL, CREATED_BY, CREATED_ON)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'N',?,NOW())`,
+                 GROSS_AMT, DISCOUNT, TAXABLE_AMT, VAT_AMOUNT, ROUND_OFF, NET_AMOUNT, CAN_CEL, CREATED_BY, CREATED_ON)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'N',?,NOW())`,
               [pretNo, pretDate, supCode, pjvNo, s(pjv.hdr.INV_NO) || null, invDate, s(hdr.NARRATION).slice(0, 150) || null,
-                tot.gross, tot.disc, tot.taxable, tot.vat, tot.net, user]);
+                tot.gross, tot.disc, tot.taxable, tot.vat, tot.roundOff, tot.net, user]);
             break;
           } catch (e) {
             if (e.code === "ER_DUP_ENTRY" && attempt < 5) continue;   // someone took the number — try the next
@@ -275,10 +304,10 @@ module.exports = function (connection) {
       } else {
         await conn.query(
           `UPDATE pret_ns_hdr SET PRET_DATE=?, SUP_CODE=?, PJV_NO=?, INV_NO=?, INV_DATE=?, NARRATION=?,
-             GROSS_AMT=?, DISCOUNT=?, TAXABLE_AMT=?, VAT_AMOUNT=?, NET_AMOUNT=?, LAST_EDITED_BY=?, LAST_EDITED_ON=NOW()
+             GROSS_AMT=?, DISCOUNT=?, TAXABLE_AMT=?, VAT_AMOUNT=?, ROUND_OFF=?, NET_AMOUNT=?, LAST_EDITED_BY=?, LAST_EDITED_ON=NOW()
            WHERE PRET_NO=?`,
           [pretDate, supCode, pjvNo, s(pjv.hdr.INV_NO) || null, invDate, s(hdr.NARRATION).slice(0, 150) || null,
-            tot.gross, tot.disc, tot.taxable, tot.vat, tot.net, user, pretNo]);
+            tot.gross, tot.disc, tot.taxable, tot.vat, tot.roundOff, tot.net, user, pretNo]);
         await conn.query(`DELETE FROM pret_ns_items WHERE PRET_NO = ?`, [pretNo]);
       }
 
@@ -296,6 +325,7 @@ module.exports = function (connection) {
       const gl = [{ ac: supCode, dc: "D", amt: tot.net }];
       crByAc.forEach((amt, ac) => { if (amt !== 0) gl.push({ ac, dc: "C", amt }); });
       if (tot.vat !== 0) gl.push({ ac: VAT_AC, dc: "C", amt: tot.vat });
+      if (roundOff !== 0) gl.push({ ac: ROUND_OFF_AC, dc: roundOff > 0 ? "C" : "D", amt: Math.abs(roundOff) });
 
       const narration = `Pur. Return (NS) agst PJV ${pjvNo}`;
       const narration1 = `Inv ${s(pjv.hdr.INV_NO)} ${dmy(pjv.hdr.INV_DATE)}`.trim();
@@ -452,4 +482,4 @@ module.exports = function (connection) {
   return router;
 };
 
-module.exports.settings = { PRET_TRAN_TYPE, VAT_AC, DEFAULT_PUR_AC };
+module.exports.settings = { PRET_TRAN_TYPE, VAT_AC, DEFAULT_PUR_AC, ROUND_OFF_AC, MAX_ROUND_OFF };

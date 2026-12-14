@@ -11,6 +11,8 @@
 //   app.use("/api", savePayment(connection));
 
 const express = require("express");
+// Approved Bank PVs are locked — an EDIT save of one is refused (409).
+const { assertNotApproved } = require("./pvApprovalApi");
 
 const MAX_ALLOC_RETRIES = 3;
 
@@ -224,6 +226,12 @@ module.exports = function (connection) {
         }
       }
     } catch (err) {
+      if (err && err.code === "PV_APPROVED") {
+        // Not a fault — the PV was approved (perhaps by someone else while
+        // this screen was open). Say so plainly.
+        console.warn("[save-payment] refused:", err.message);
+        return res.status(409).json({ message: err.message });
+      }
       console.error("[save-payment] failed:", err);
       if (err && err.code === "ER_DUP_ENTRY") {
         return res.status(409).json({
@@ -249,6 +257,14 @@ module.exports = function (connection) {
     const vchrNo = isAdd
       ? await nextVchrNo(conn, vchrData.TranType)
       : vchrData.VchrNo;
+
+    // An approved Bank PV may not be changed. Checked inside the transaction,
+    // before anything is deleted, with the header row locked so an Approve
+    // pressed during this save waits and then approves what was saved.
+    // ADD is a new number and can never be approved, so it is skipped.
+    if (!isAdd) {
+      await assertNotApproved(conn, vchrData.TranType, vchrNo);
+    }
 
     // On ADD the number is brand new, so these would match nothing — five
     // pointless statements and five sets of locks per save. Only EDIT needs

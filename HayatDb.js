@@ -8052,3 +8052,13 @@ app.use("/api", require("./routes/cashFlowApi")(connection));
 //
 const stlApi = require("./routes/stlApi");
 app.use("/api", stlApi(connection));
+//
+const vat201Api = require("./routes/vat201Api");
+app.use("/api", vat201Api(connection));
+//
+app.use('/api', require('./routes/pvApprovalApi')(connection));
+//
+const corpTaxApi = require("./routes/corpTaxApi");
+app.use("/api", corpTaxApi(connection));
+//
+app.use("/api", require("./routes/approvalRightsApi")(connection));

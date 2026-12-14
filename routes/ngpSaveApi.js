@@ -104,7 +104,9 @@ module.exports = function (connection) {
       const courier = r2(ngpNum(netData.CourierChg));      // part of the taxable amount
       const courierAcc = String(netData.CourierAcc || NGP_GL.COURIER_ACC).trim();
       if (courier < 0) return res.status(400).json({ message: "Courier charges cannot be negative" });
-      const net = r2(gross - disc + courier + vat);
+      const taxable = r2(gross - disc + courier);
+      const vatPerc = r2(ngpNum(netData.VatPerc));
+      const net = r2(taxable + vat);
       if (Math.abs(net - ngpNum(netData.AMOUNT)) > 0.01) {
         console.warn(`NGP ${givenNo}: screen net ${netData.AMOUNT} ≠ computed net ${net}; using computed`);
       }
@@ -169,9 +171,12 @@ module.exports = function (connection) {
           // ADD = plain INSERT, so a number clash throws ER_DUP_ENTRY instead of
           // overwriting another user's voucher. EDIT keeps the upsert (row is
           // confirmed to exist and locked above).
+          // TAXABLE_AMT / VAT_PERC / VAT_AMOUNT stored on the header (14-Dec-2026)
+          // so the VAT 201 return and Purchase Register can read them directly.
           const insertPart = `
-            INSERT INTO ngp_net (PRCH_NO, PRCH_DATE, SUP_CODE, INV_NO, INV_DATE, NARRATION, DISCOUNT, COURIER_CHG, AMOUNT)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+            INSERT INTO ngp_net (PRCH_NO, PRCH_DATE, SUP_CODE, INV_NO, INV_DATE, NARRATION, DISCOUNT, COURIER_CHG,
+                                 TAXABLE_AMT, VAT_PERC, VAT_AMOUNT, AMOUNT)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
           const upsertPart = `
             ON DUPLICATE KEY UPDATE
               PRCH_DATE = VALUES(PRCH_DATE),
@@ -181,11 +186,15 @@ module.exports = function (connection) {
               NARRATION = VALUES(NARRATION),
               DISCOUNT  = VALUES(DISCOUNT),
               COURIER_CHG = VALUES(COURIER_CHG),
+              TAXABLE_AMT = VALUES(TAXABLE_AMT),
+              VAT_PERC    = VALUES(VAT_PERC),
+              VAT_AMOUNT  = VALUES(VAT_AMOUNT),
               AMOUNT    = VALUES(AMOUNT)`;
           const netResult = await q(
             conn,
             mode === "ADD" ? insertPart : insertPart + upsertPart,
-            [vchrNo, vchrDt, supCd, invNo, invDt, netData.Narration, disc, courier, net]
+            [vchrNo, vchrDt, supCd, invNo, invDt, netData.Narration, disc, courier,
+              taxable, vatPerc, vat, net]
           );
           console.log(`NGP_NET ${mode}:`, vchrNo, netResult.affectedRows);
 
