@@ -308,26 +308,27 @@ module.exports = function (connection) {
         if (d <= end) push("IN_PROM", d, code, cMap.get(code)?.CUST_NAME || code, `Promise for ${p.D}`, Number(p.A));
       }
 
-      /* cheques (PDC / current) not yet realised */
-      try {
-        const chq = await q("SELECT * FROM v_all_cheques WHERE TRAN_TYPE IN ('03','04') AND COALESCE(REALISED,'N') <> 'Y'");
-        if (chq.length) {
-          const k = chq[0];
-          const dk = pickCol(k, ["CHQ_DATE", "CHQDATE", "CHEQUE_DATE", "CHQ_DT", "CHQDT"]);
-          const ak = pickCol(k, ["AMOUNT", "CHQ_AMT", "CHQ_AMOUNT", "AMT"]);
-          const nk = pickCol(k, ["CHQ_NO", "CHEQUE_NO", "CHQNO"]);
-          const pk = pickCol(k, ["CUST_NAME", "PARTY_NAME", "ACC_HEAD", "SUP_NAME", "NAME", "PAYEE"]);
-          const ck = pickCol(k, ["ACC_CODE", "CUST_CODE", "PARTY_CODE", "SUP_CODE"]);
-          if (!dk || !ak) warn.push("Cheques: date/amount column not recognised in v_all_cheques — PDCs left out.");
-          else for (const r of chq) {
-            let d = ymd(r[dk]); if (!d) continue;
+      /* PDCs not yet realised — read straight from pdc_rcd / pdc_isu (REALISED = 'Y' once realised) */
+      const chqRead = async (tbl, code, line, nameOf) => {
+        try {
+          const rows = await q(`SELECT CHQ_NO, DATE_FORMAT(CHQ_DATE,'%Y-%m-%d') AS D, ${code} AS CODE, AMOUNT, CHQ_BANK
+                                  FROM ${tbl} WHERE COALESCE(REALISED,'N') = 'N' AND CHQ_DATE IS NOT NULL`);
+          const oldest = addD(today, -Number(st.OVERDUE_WINDOW || 30));
+          let oldN = 0, oldAmt = 0;
+          for (const r of rows) {
+            let d = r.D; const amt = Math.abs(Number(r.AMOUNT) || 0);
+            if (!d || !amt) continue;
+            if (d < oldest) { oldN++; oldAmt += amt; continue; }   // long overdue, still not realised
             if (d < today) d = today;
             if (d > end) continue;
-            const inn = String(r.TRAN_TYPE) === "03";
-            push(inn ? "IN_PDC" : "OUT_PDC", d, ck ? String(r[ck] ?? "") : "", pk ? String(r[pk] ?? "") : "", `Chq ${nk ? r[nk] : ""}`, Math.abs(Number(r[ak]) || 0));
+            const c = String(r.CODE ?? "").trim();
+            push(line, d, c, nameOf(c) || c, `Chq ${r.CHQ_NO}${r.CHQ_BANK ? " · " + r.CHQ_BANK : ""}`, amt);
           }
-        }
-      } catch (e) { warn.push(`Cheques not read (${e.sqlMessage || e.message}).`); }
+          if (oldN) warn.push(`${tbl}: ${oldN} unrealised cheques dated before ${oldest} (${oldAmt.toFixed(2)}) left out — realise or reverse them.`);
+        } catch (e) { warn.push(`${tbl} not read (${e.sqlMessage || e.message}).`); }
+      };
+      await chqRead("pdc_rcd", "CUST_CODE", "IN_PDC", (c) => cMap.get(c)?.CUST_NAME);
+      await chqRead("pdc_isu", "SUP_CODE", "OUT_PDC", (c) => sMap.get(c)?.SUP_NAME);
 
       /* suppliers: approved Payment Advices first, then the rest of the open invoices */
       const adviced = new Map();
