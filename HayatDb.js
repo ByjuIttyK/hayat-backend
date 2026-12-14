@@ -5320,11 +5320,15 @@ app.get("/api/prethdr/:vch", function (req, res) {
     }
   );
 });
-
 app.get("/api/nstklst/:dys", function (req, res) {
   connection.query(
     "select a.PJV_NO,DATE_FORMAT(a.PJV_DATE,'%d/%m/%Y') PJV_DATE, a.SUP_CODE," +
     " b.SUP_NAME, a.INV_NET_AMT, a.LPO_NO,a.DR_CODE,a.INV_NO,DATE_FORMAT(a.INV_DATE,'%d/%m/%Y') INV_DATE,a.NARRATION ," +
+    // Every job on the purchase's lines, e.g. '3878, 3901' (14-Dec-2026)
+    " (SELECT GROUP_CONCAT(DISTINCT i.JOB_NO ORDER BY i.JOB_NO SEPARATOR ', ')" +
+    "    FROM purchase_items_ns i" +
+    "   WHERE i.PJV_NO = a.PJV_NO" +
+    "     AND i.JOB_NO IS NOT NULL AND i.JOB_NO <> '') AS JOB_NO," +
     " a.CREATED_BY,DATE_FORMAT(a.CREATED_ON,     '%Y-%m-%d %H:%i:%s') AS CREATED_ON," +
     " a.LAST_EDITED_BY,DATE_FORMAT(a.LAST_EDITED_ON, '%Y-%m-%d %H:%i:%s') AS LAST_EDITED_ON " +
     " from purchase_hdr_ns a left outer join sup_mst b on b.SUP_CODE = a.SUP_CODE  " +
@@ -5335,15 +5339,13 @@ app.get("/api/nstklst/:dys", function (req, res) {
 
     function (err, result) {
       if (err) {
-        throw err;
-      } else {
-        //  console.log("Oracle Purchase LC LST", result.rows);
-        res.json(result)
+        console.error("nstklst error:", err);
+        return res.status(500).json({ error: err.message });
       }
+      res.json(result);
     }
   );
 });
-
 
 
 
