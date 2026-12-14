@@ -8046,4 +8046,7 @@ app.use("/api", require("./routes/collFollowupApi")(connection));
 //
 app.use("/api", require("./routes/bgApi")(connection));
 //
- app.use("/api", require("./routes/cashFlowApi")(connection));
+app.use("/api", require("./routes/cashFlowApi")(connection));
+//
+const stlApi = require("./routes/stlApi");
+app.use("/api", stlApi(connection));
