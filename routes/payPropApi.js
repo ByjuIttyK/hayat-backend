@@ -93,7 +93,8 @@ module.exports = function (connection) {
   });
 
   /* ── One proposal ── */
-  router.get("/pay-prop/:no(\\d+)", async (req, res) => {
+  router.get("/pay-prop/:no", async (req, res, next) => {
+    if (!/^\d+$/.test(req.params.no)) return next();
     try {
       const no = Number(req.params.no);
       const [hdr] = await q(
@@ -194,7 +195,8 @@ module.exports = function (connection) {
   });
 
   /* ── Status change ── */
-  router.post("/pay-prop/:no(\\d+)/status", async (req, res) => {
+  router.post("/pay-prop/:no/status", async (req, res, next) => {
+    if (!/^\d+$/.test(req.params.no)) return next();
     try {
       const no = Number(req.params.no);
       const to = String(req.body?.status || "");

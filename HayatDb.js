@@ -8044,3 +8044,6 @@ app.use("/api", require("./routes/payPropApi")(connection));
 //
 app.use("/api", require("./routes/collFollowupApi")(connection));
 //
+app.use("/api", require("./routes/bgApi")(connection));
+//
+ app.use("/api", require("./routes/cashFlowApi")(connection));
