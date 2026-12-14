@@ -8062,3 +8062,6 @@ const corpTaxApi = require("./routes/corpTaxApi");
 app.use("/api", corpTaxApi(connection));
 //
 app.use("/api", require("./routes/approvalRightsApi")(connection));
+//
+app.use("/api", require("./routes/kpiCardApi")(connection));
+//
