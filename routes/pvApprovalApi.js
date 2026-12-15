@@ -2,6 +2,14 @@
 // ─────────────────────────────────────────────────────────────────────────────
 // Bank PV (TRAN_TYPE '04') Approve / Revoke.
 //
+// WHICH PVs NEED APPROVAL (15-Dec-2026)
+//   Only when the PV is paid from (Credit side):
+//     • a bank account     — acc_mst.REPORT_LN = '111' and GL_CODE = '011', or
+//     • the PDC Issued a/c — 201-002-0-001
+//   Any other credit account (credit card etc.) needs no approval: no Approve
+//   button, prints allowed at once, not shown as Pending on the list.
+//   Change the rule in APPROVAL_RULE below; the screens read it from here.
+//
 // The flag lives on the voucher header (vouchers). Run once, laptop and VPS:
 //
 //   ALTER TABLE vouchers
@@ -30,10 +38,12 @@
 // instead, change only canApprove() below.
 //
 // Routes (mounted under /api):
-//   GET  /pv-approval/:tranType/:vchrNo   → { APPROVED, APPROVED_BY, APPROVED_ON, REVOKED_BY, REVOKED_ON, CAN_APPROVE }
-//   POST /pv-approval/approve  { tranType, vchrNo }    403 unless canApprove
+//   GET  /pv-approval-accounts            → ['111-011-0-001', …] credit accounts that need approval
+//   GET  /pv-approval/:tranType/:vchrNo   → { APPROVED, APPROVED_BY, APPROVED_ON, REVOKED_BY, REVOKED_ON, REQUIRED, CAN_APPROVE }
+//   POST /pv-approval/approve  { tranType, vchrNo }    403 unless canApprove, 400 when no approval is needed
 //   POST /pv-approval/revoke   { tranType, vchrNo }    403 unless canApprove
-//   POST /pv-approval-list     { tranType, vchrNos[] }  → status of many vouchers (InfoGrid)
+//   POST /pv-approval-list     { tranType, vchrNos[] }  → status of many vouchers (InfoGrid);
+//                                                         PVs that need no approval are left out
 //
 // Also exports assertNotApproved(db, tranType, vchrNo) for the PV save and
 // delete routes, so an approved voucher cannot be changed even from an old
@@ -45,6 +55,8 @@
 const express = require('express');
 
 const APPROVABLE = new Set(['04']);          // Bank PV only
+const APPROVAL_RULE = { reportLn: '111', glCode: '011', accCodes: ['201-002-0-001'] };
+const APPROVE_RIGHT = 'PV_APPROVE';
 
 // The signed-in user from the JWT middleware. Match this to however
 // CREATED_BY is filled in the other save routes if the field name differs.
@@ -53,8 +65,6 @@ function whoIs(req) {
   const name = u.username || u.USER_NAME || u.user_name || u.userId || u.USER_ID || u.id || 'unknown';
   return String(name).substring(0, 30);
 }
-
-const APPROVE_RIGHT = 'PV_APPROVE';
 
 // Role name(s) from the JWT payload, lower-cased. Covers the usual spellings;
 // trim it to the one field your token actually carries.
@@ -91,10 +101,30 @@ async function canApprove(db, req) {
 
 // Turns "column not there" into a message that says what to run.
 function explain(err) {
-  if (err && err.code === 'ER_BAD_FIELD_ERROR') {
+  if (err && err.code === 'ER_BAD_FIELD_ERROR' && /APPROVED|REVOKED/i.test(err.sqlMessage || '')) {
     return 'vouchers has no APPROVED columns yet — run the ALTER TABLE at the top of pvApprovalApi.js';
   }
   return (err && err.sqlMessage) || (err && err.message) || 'PV approval failed';
+}
+
+/** Credit accounts that make a Bank PV need approval (see APPROVAL_RULE). */
+async function approvalAccounts(db) {
+  const [rows] = await db.query(
+    'SELECT ACC_CODE FROM acc_mst WHERE TRIM(REPORT_LN) = ? AND TRIM(GL_CODE) = ?',
+    [APPROVAL_RULE.reportLn, APPROVAL_RULE.glCode]
+  );
+  return [...new Set([...APPROVAL_RULE.accCodes, ...rows.map((r) => String(r.ACC_CODE).trim())])];
+}
+
+/** Of these vouchers, the ones credited to an account that needs approval. */
+async function needingApproval(db, tranType, vchrNos) {
+  if (!vchrNos.length) return new Set();
+  const [rows] = await db.query(
+    `SELECT DISTINCT VCHR_NO FROM tran_acc
+      WHERE TRAN_TYPE = ? AND VCHR_NO IN (?) AND DB_CR = 'C' AND TRIM(ACC_CODE) IN (?)`,
+    [tranType, vchrNos, await approvalAccounts(db)]
+  );
+  return new Set(rows.map((r) => String(r.VCHR_NO).trim()));
 }
 
 async function readStatus(db, tranType, vchrNo, { lock = false } = {}) {
@@ -127,11 +157,22 @@ function factory(connection) {
   const router = express.Router();
   const db = connection.promise();
 
-  router.get('/pv-approval/:tranType/:vchrNo', async (req, res) => {
+  router.get('/pv-approval-accounts', async (_req, res) => {
     try {
-      const s = await readStatus(db, req.params.tranType, req.params.vchrNo);
+      res.json(await approvalAccounts(db));
+    } catch (err) {
+      console.error('[pv-approval-accounts]', err.code, err.sqlMessage || err.message);
+      res.status(500).json({ error: explain(err) });
+    }
+  });
+
+  router.get('/pv-approval/:tranType/:vchrNo', async (req, res) => {
+    const { tranType, vchrNo } = req.params;
+    try {
+      const s = await readStatus(db, tranType, vchrNo);
       if (!s) return res.status(404).json({ error: 'Voucher not found' });
-      res.json({ ...s, CAN_APPROVE: await canApprove(db, req) });
+      const need = await needingApproval(db, tranType, [vchrNo]);
+      res.json({ ...s, REQUIRED: need.size > 0, CAN_APPROVE: await canApprove(db, req) });
     } catch (err) {
       console.error('[pv-approval] get', err.code, err.sqlMessage || err.message);
       res.status(500).json({ error: explain(err) });
@@ -146,6 +187,11 @@ function factory(connection) {
     try {
       if (!(await canApprove(db, req))) {
         return res.status(403).json({ error: 'You do not have the right to approve or revoke PVs' });
+      }
+      const required = (await needingApproval(db, tranType, [vchrNo])).size > 0;
+      // Revoke stays open for any approved PV, so an earlier approval can always be taken back
+      if (approve && !required) {
+        return res.status(400).json({ error: `PV ${vchrNo} as saved is not paid from a bank or PDC Issued account — no approval is needed` });
       }
       const user = whoIs(req);
       // The WHERE on APPROVED makes it safe when two users press at once:
@@ -162,13 +208,14 @@ function factory(connection) {
 
       const s = await readStatus(db, tranType, vchrNo);
       if (!s) return res.status(404).json({ error: `PV ${vchrNo} not found` });
+      const status = { ...s, REQUIRED: required, CAN_APPROVE: true };
       if (!r.affectedRows) {
         return res.status(409).json({
           error: approve ? `PV ${vchrNo} is already approved` : `PV ${vchrNo} is not approved`,
-          status: { ...s, CAN_APPROVE: true },
+          status,
         });
       }
-      res.json({ ...s, CAN_APPROVE: true });
+      res.json(status);
     } catch (err) {
       console.error('[pv-approval]', approve ? 'approve' : 'revoke', err.code, err.sqlMessage || err.message);
       res.status(500).json({ error: explain(err) });
@@ -178,6 +225,8 @@ function factory(connection) {
   // ── Approval status for a list of vouchers (InfoGrid Bank PV list) ───────
   // POST /pv-approval-list  { tranType: '04', vchrNos: ['0000004327', ...] }
   //   → [{ VCHR_NO, APPROVED, APPROVED_BY, APPROVED_ON }]
+  // A PV that needs no approval (and was not approved earlier) is not returned,
+  // so the list shows no chip, no amber tint and does not count it as Pending.
   // POST rather than GET: a list can carry a few thousand voucher numbers.
   router.post('/pv-approval-list', async (req, res) => {
     const { tranType, vchrNos } = req.body || {};
@@ -186,14 +235,16 @@ function factory(connection) {
     try {
       const out = [];
       for (let i = 0; i < nos.length; i += 1000) {          // IN (...) in chunks
+        const part = nos.slice(i, i + 1000);
+        const need = await needingApproval(db, tranType, part);
         const [rows] = await db.query(
           `SELECT VCHR_NO, COALESCE(APPROVED,'N') AS APPROVED, APPROVED_BY,
                   DATE_FORMAT(APPROVED_ON, '%d/%m/%Y %H:%i') AS APPROVED_ON
              FROM vouchers
             WHERE TRAN_TYPE = ? AND VCHR_NO IN (?)`,
-          [tranType, nos.slice(i, i + 1000)]
+          [tranType, part]
         );
-        out.push(...rows);
+        out.push(...rows.filter((r) => r.APPROVED === 'Y' || need.has(String(r.VCHR_NO).trim())));
       }
       res.json(out);
     } catch (err) {
