@@ -8065,3 +8065,5 @@ app.use("/api", require("./routes/approvalRightsApi")(connection));
 //
 app.use("/api", require("./routes/kpiCardApi")(connection));
 //
+app.use("/api", require("./routes/kpiCardApi")(connection));
+//
