@@ -8070,3 +8070,5 @@ app.use("/api", require("./routes/kpiCardApi")(connection));
 //
 app.use("/api", require("./routes/kpiCardApi")(connection));
 //
+app.use("/api", require("./routes/collOsInvApi")(connection));
+//
