@@ -5120,6 +5120,8 @@ app.get("/api/lastdo-all", function (req, res) {
 // JobFinancePanel. The settled part is converted with the R.V.'s own rate (AMOUNT_FRGN / AMOUNT).
 // (Before: the full AMOUNT_FRGN of every R.V. that touched the job — an R.V. paying several jobs
 //  was counted in full on each.)
+// Received per job: the part of each receipt settled against the job's (non-cancelled) invoices.
+// Sales returns (SOURCE_TYPE '08') are left out: the Job List deducts them in its own column.
 app.get("/api/jobRcp-all", function (req, res) {
   connection.query(
     `SELECT x.JOB_NO,
@@ -5132,6 +5134,7 @@ app.get("/api/jobRcp-all", function (req, res) {
        JOIN adj_dtl a
          ON a.STLD_DOC  = x.INV_NO
         AND a.STLD_TYPE = '06'
+        AND COALESCE(a.SOURCE_TYPE, '') <> '08'
        LEFT JOIN vouchers v
          ON v.TRAN_TYPE = a.SOURCE_TYPE
         AND v.VCHR_NO   = a.SOURCE_DOC

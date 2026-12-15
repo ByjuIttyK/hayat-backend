@@ -17,9 +17,11 @@
    GET  /api/cf/detail?line=OP_CUST&from&to               accounts behind one line
    GET  /api/cf/map                                       report lines with their mapping (+ suggestion)
    GET  /api/cf/forecast?days=182                         Cash Flow Forecast items (see below); needs sql/cf_forecast_tables.sql
+   GET  /api/cf/opening-detail?asOn=YYYY-MM-DD            cash & bank accounts behind the forecast's opening balance
    POST /api/cf/map  { lines:[{REPORT_LN, CF_LINE}], accounts:[{ACC_CODE, CF_LINE|null}] }
 ══════════════════════════════════════════════════════════════════ */
 const express = require("express");
+const { interestPlan } = require("./stlApi"); // monthly STL interest instalments
 
 const LINES = {
   CASH: { sec: "-", name: "Cash & bank (the cash itself)" },
@@ -229,6 +231,9 @@ module.exports = function (connection) {
        OUT_PDC  PDCs issued, not realised, on cheque date
        OUT_SAL  salaries: average monthly cash paid (last AVG_MONTHS months) on SAL_DAY
        OUT_EXP  regular expenses: average monthly operating expenses + bank charges paid, spread weekly
+       OUT_STL  Short Term Loans (stl_hdr, OPEN): principal on the maturity date (past maturity → today)
+       OUT_STLI STL interest, payable every month (instalments before today are taken as already debited)
+       IN_STLM  STL margin, held by the bank and released on the maturity date
      ════════════════════════════════════════════════════════════════ */
   const fcSettings = async () => (await q("SELECT * FROM cf_fc_settings WHERE ID = 1"))[0]
     || { MIN_BAL: 0, CUS_DAYS: 60, SUP_DAYS: 60, OVERDUE_WINDOW: 30, SAL_DAY: 5, AVG_MONTHS: 3 };
@@ -357,6 +362,57 @@ module.exports = function (connection) {
         }
       } catch (e) { warn.push(`Supplier open invoices not read (${e.sqlMessage || e.message}).`); }
 
+      /* Short Term Loans: principal out, monthly interest out, margin back in at maturity */
+      try {
+        const loans = await q(`SELECT STL_NO, BANK_NAME, BANK_REF, BENEFICIARY, CURRENCY, PRINCIPAL_AMT, SETTLED_PRIN, MARGIN_AMT, INTEREST_AMT,
+                                      BASE_RATE, MARGIN_RATE, TOTAL_RATE, MIN_RATE,
+                                      DATE_FORMAT(VALUE_DATE,'%Y-%m-%d') AS V, DATE_FORMAT(MATURITY_DATE,'%Y-%m-%d') AS M
+                                 FROM stl_hdr WHERE STATUS = 'OPEN' AND MATURITY_DATE IS NOT NULL`);
+        const schedRows = loans.length ? await q(`SELECT STL_NO, DATE_FORMAT(DUE_DATE,'%Y-%m-%d') AS D, COMPONENT, AMOUNT, PAID
+                                                    FROM stl_sched WHERE STL_NO IN (?) ORDER BY STL_NO, DUE_DATE, SR_NO`, [loans.map((l) => l.STL_NO)]) : [];
+        const FX = { AED: 1, USD: 3.6725 };   // forecast is in AED; USD is pegged
+        const sum = (a) => r2(a.reduce((s, x) => s + Number(x.A || 0), 0));
+        const noInt = [], late = [], noFx = [];
+        for (const l of loans) {
+          const fx = FX[String(l.CURRENCY || "AED").toUpperCase()];
+          if (!fx) { noFx.push(l.STL_NO); continue; }
+          const who = `${l.BANK_NAME || "Bank"} STL ${l.STL_NO}${l.BENEFICIARY ? " · " + l.BENEFICIARY : ""}`;
+          const mine = schedRows.filter((s) => s.STL_NO === l.STL_NO).map((s) => ({ D: s.D || l.M, A: Number(s.AMOUNT) || 0, K: s.COMPONENT, PAID: s.PAID === "Y" }));
+          const put = (L, d, ref, a) => { const D = d < today ? today : d; if (D <= end) push(L, D, "", who, ref, a * fx); };
+          if (l.M < today) late.push(l.STL_NO);
+
+          /* principal: the schedule when it agrees with the loan amount, else the whole loan at maturity */
+          const loan = r2(l.PRINCIPAL_AMT), left = r2(loan - Number(l.SETTLED_PRIN || 0));
+          const prin = mine.filter((s) => s.K === "PRINCIPAL");
+          const open = prin.filter((s) => !s.PAID);
+          if (prin.length && Math.abs(sum(prin) - loan) <= 1 && sum(open) <= left + 0.01) open.forEach((s) => put("OUT_STL", s.D, l.BANK_REF || "", s.A));
+          else put("OUT_STL", l.M, l.BANK_REF || "", left);
+
+          /* interest: a schedule with several interest lines is used as entered; one line (or none) is split monthly */
+          let ints = mine.filter((s) => s.K === "INTEREST");
+          if (ints.length <= 1) {
+            let total = ints.length ? ints[0].A : Number(l.INTEREST_AMT) || 0;
+            if (!total && l.V) {
+              const rate = Math.max(Number(l.TOTAL_RATE) || Number(l.BASE_RATE || 0) + Number(l.MARGIN_RATE || 0), Number(l.MIN_RATE || 0));
+              total = r2(loan * rate / 100 * Math.max(0, (Date.parse(l.M) - Date.parse(l.V)) / 86400000) / 360);
+            }
+            if (!total) noInt.push(l.STL_NO);
+            const paid = ints.length === 1 && ints[0].PAID;
+            ints = paid ? [] : interestPlan(l.V, l.M, total).map((p) => ({ ...p, PAID: false }));
+          }
+          ints.forEach((s, i) => {
+            if (s.PAID || (s.D < today && s.D < l.M)) return;   // earlier months: already debited by the bank
+            put("OUT_STLI", s.D, `Interest ${i + 1} of ${ints.length}`, s.A);
+          });
+
+          /* margin held by the bank comes back at maturity */
+          put("IN_STLM", l.M, `Margin released · ${l.BANK_REF || ""}`, Number(l.MARGIN_AMT) || 0);
+        }
+        if (late.length) warn.push(`STL ${late.join(", ")}: past maturity but still Open — counted as due today. Mark as Settled if already paid.`);
+        if (noInt.length) warn.push(`STL ${noInt.join(", ")}: no interest amount or rate entered — interest is missing from the forecast.`);
+        if (noFx.length) warn.push(`STL ${noFx.join(", ")}: currency is not AED or USD — left out.`);
+      } catch (e) { if (e.code !== "ER_NO_SUCH_TABLE") warn.push(`Short Term Loans not read (${e.sqlMessage || e.message}).`); }
+
       /* salaries and regular expenses: average actual cash paid in the last full months */
       let salM = 0, expM = 0;
       if (cl.cash.length) {
@@ -384,6 +440,25 @@ module.exports = function (connection) {
 
       res.json({ today, end, opening, settings: { ...st, MIN_BAL: Number(st.MIN_BAL) }, salMonthly: salM, expMonthly: expM, items, warnings: warn });
     } catch (e) { fail(res, "cf/forecast:", e); }
+  });
+
+  /* Accounts behind "Opening cash & bank": same accounts, cut-off and Dr/Cr rule as cashBal(), so the total agrees */
+  router.get("/cf/opening-detail", async (req, res) => {
+    try {
+      const asOn = isoOk(req.query.asOn) ? req.query.asOn : new Date().toISOString().slice(0, 10);
+      const cl = await classifier();
+      const from = await yearStart(asOn);
+      if (!cl.cash.length) return res.json({ asOn, from, rows: [], total: 0 });
+      const [bal, heads] = await Promise.all([
+        q(`SELECT ACC_CODE, SUM(IF(DB_CR = 'D', AMOUNT, -AMOUNT)) AS BAL, DATE_FORMAT(MAX(DATTE),'%Y-%m-%d') AS LAST_DT
+             FROM tran_acc WHERE ACC_CODE IN (?) AND DATTE < ? GROUP BY ACC_CODE`, [cl.cash, addD(asOn, 1)]),
+        q("SELECT AC_CODE, AC_HEAD FROM ac_list WHERE AC_CODE IN (?)", [cl.cash]),
+      ]);
+      const h = new Map(heads.map((x) => [String(x.AC_CODE).trim(), x.AC_HEAD]));
+      const rows = bal.map((r) => { const c = String(r.ACC_CODE).trim(); return { ACC_CODE: c, AC_HEAD: h.get(c) || "", BALANCE: r2(r.BAL), LAST_DT: r.LAST_DT }; })
+        .sort((a, b) => b.BALANCE - a.BALANCE);
+      res.json({ asOn, from, rows, total: r2(bal.reduce((s, r) => s + Number(r.BAL || 0), 0)) });
+    } catch (e) { fail(res, "cf/opening-detail:", e); }
   });
 
   router.get("/cf/fc-settings", async (_req, res) => {

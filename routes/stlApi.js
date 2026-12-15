@@ -44,6 +44,36 @@ const num = (v) => {
 };
 const str = (v, len) => (v === null || v === undefined || String(v).trim() === "" ? null : String(v).trim().slice(0, len));
 const dayDiff = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 86400000);
+
+// ---------- monthly interest ----------
+// The bank debits STL interest every month. The total interest is shared over the instalments by days.
+//   "VALUE_DAY" : every month on the value-date day (26/10 -> 26/11, 26/12 ...), the last one at maturity
+//   "MONTH_END" : on the last day of every month, the last one at maturity
+// Keep the same setting in hooks/useStlEntry.ts (INT_BASIS).
+const INT_BASIS = "VALUE_DAY";
+function interestPlan(valueIso, matIso, total) {
+  const amt = Number(total) || 0;
+  if (!valueIso || !matIso || !(amt > 0)) return [];
+  const days = dayDiff(valueIso, matIso);
+  if (!(days > 0)) return [];
+  const [y, m, d] = valueIso.split("-").map(Number);
+  const cuts = [];
+  for (let k = 0; k < 120; k++) {
+    const last = new Date(Date.UTC(y, m + k, 0)).getUTCDate(); // last day of month (value month + k)
+    const iso = new Date(Date.UTC(y, m - 1 + k, INT_BASIS === "MONTH_END" ? last : Math.min(d, last))).toISOString().slice(0, 10);
+    if (iso >= matIso) break;
+    if (iso > valueIso) cuts.push(iso);
+  }
+  cuts.push(matIso);
+  let done = 0;
+  return cuts.map((D) => {
+    const upTo = Math.round((amt * dayDiff(valueIso, D) / days) * 100) / 100;
+    const A = Math.round((upTo - done) * 100) / 100;
+    done = upTo;
+    return { D, A };
+  });
+}
+
 const getUser = (req) =>
   String(req.user?.username || req.user?.user_name || req.user?.userId || req.body?.USER || "system").slice(0, 30);
 const userErr = (msg) => Object.assign(new Error(msg), { userErr: true });
@@ -53,7 +83,7 @@ const HDR = [
   ["STL_DATE", "D"], ["BANK_ACC_CODE", "S", 20], ["BANK_NAME", "S", 100], ["FACILITY_TYPE", "S", 60],
   ["BANK_REF", "S", 60], ["YOUR_REF", "S", 40], ["CUSTOMER_ID", "S", 20], ["TRAN_DATE", "D"],
   ["VALUE_DATE", "D"], ["MATURITY_DATE", "D"], ["TENOR_DAYS", "N"], ["CURRENCY", "S", 3],
-  ["PRINCIPAL_AMT", "N"], ["MARGIN_AMT", "N"], ["INVOICE_AMT", "N"], ["BASE_RATE", "N"],
+  ["PRINCIPAL_AMT", "N"], ["MARGIN_AMT", "N"], ["BASE_RATE", "N"],
   ["MARGIN_RATE", "N"], ["TOTAL_RATE", "N"], ["MIN_RATE", "N"], ["INTEREST_AMT", "N"],
   ["PROCESSING_FEE", "N"], ["PENAL_RATE_PRIN", "N"], ["PENAL_RATE_INT", "N"], ["SUP_CODE", "S", 20],
   ["BENEFICIARY", "S", 150], ["BENEF_BANK", "S", 150], ["CREDIT_ACCOUNT", "S", 40], ["SUP_INV_REF", "S", 60],
@@ -126,7 +156,7 @@ module.exports = function (connection) {
                 DATE_FORMAT(h.VALUE_DATE,'%d/%m/%Y') VALUE_DATE,
                 DATE_FORMAT(h.MATURITY_DATE,'%d/%m/%Y') MATURITY_DATE,
                 DATE_FORMAT(h.MATURITY_DATE,'%Y-%m') MAT_MONTH,
-                h.TENOR_DAYS, h.CURRENCY, h.PRINCIPAL_AMT, h.INTEREST_AMT, h.PROCESSING_FEE, h.TOTAL_RATE,
+                h.TENOR_DAYS, h.CURRENCY, h.PRINCIPAL_AMT, h.MARGIN_AMT, h.INTEREST_AMT, h.PROCESSING_FEE, h.TOTAL_RATE,
                 IFNULL(h.PRINCIPAL_AMT,0) + IFNULL(h.INTEREST_AMT,0) TOTAL_PAYABLE,
                 h.SUP_CODE, COALESCE(h.BENEFICIARY, s.sup_name) BENEFICIARY, h.SUP_INV_REF, h.STATUS,
                 DATE_FORMAT(h.SETTLED_DATE,'%d/%m/%Y') SETTLED_DATE,
@@ -209,7 +239,6 @@ module.exports = function (connection) {
         if (!f.TENOR_DAYS) f.TENOR_DAYS = d;
         else if (Number(f.TENOR_DAYS) !== d) warnings.push(`Tenor on advice is ${f.TENOR_DAYS} days but dates give ${d} days`);
       }
-      if (f.PRINCIPAL_AMT && f.MARGIN_AMT) f.INVOICE_AMT = +(f.PRINCIPAL_AMT + f.MARGIN_AMT).toFixed(2);
       const rate = Math.max(Number(f.TOTAL_RATE || 0), Number(f.MIN_RATE || 0));
       if (f.PRINCIPAL_AMT && rate && f.TENOR_DAYS) {
         const calc = +((f.PRINCIPAL_AMT * rate) / 100 * f.TENOR_DAYS / 360).toFixed(2);
@@ -218,7 +247,7 @@ module.exports = function (connection) {
           warnings.push(`Interest on advice ${f.INTEREST_AMT} differs from calculated ${calc} (Actual/360 at ${rate}%)`);
       }
 
-      const sched = (Array.isArray(ai.SCHEDULE) ? ai.SCHEDULE : [])
+      let sched = (Array.isArray(ai.SCHEDULE) ? ai.SCHEDULE : [])
         .map((s, i) => ({
           SR_NO: i + 1,
           DUE_DATE: toDmy(toDb(s.DUE_DATE)),
@@ -229,6 +258,19 @@ module.exports = function (connection) {
           PAID: "N",
         }))
         .filter((s) => s.AMOUNT);
+
+      // one interest line for the whole loan -> monthly instalments (the bank debits interest every month)
+      const ints = sched.filter((s) => s.COMPONENT === "INTEREST");
+      if (ints.length === 1 && vIso && mIso) {
+        const plan = interestPlan(vIso, mIso, ints[0].AMOUNT);
+        if (plan.length > 1) {
+          sched = [
+            ...plan.map((p) => ({ ...ints[0], DUE_DATE: toDmy(p.D), AMOUNT: p.A })),
+            ...sched.filter((s) => s.COMPONENT !== "INTEREST"),
+          ].map((s, i) => ({ ...s, SR_NO: i + 1 }));
+          warnings.push(`Interest ${ints[0].AMOUNT} is one line on the advice — split into ${plan.length} monthly instalments in the schedule`);
+        }
+      }
 
       // ---- duplicate check
       if (f.BANK_REF) {
@@ -383,11 +425,12 @@ module.exports = function (connection) {
         }
       }
 
-      // schedule — rebuild; default to principal + interest at maturity
+      // schedule — rebuild; default to monthly interest + principal at maturity
       let lines = (sched || []).filter((s) => num(s.AMOUNT));
       if (!lines.length) {
-        lines = [{ DUE_DATE: hdr.MATURITY_DATE, COMPONENT: "PRINCIPAL", AMOUNT: hdr.PRINCIPAL_AMT }];
-        if (num(hdr.INTEREST_AMT)) lines.push({ DUE_DATE: hdr.MATURITY_DATE, COMPONENT: "INTEREST", AMOUNT: hdr.INTEREST_AMT });
+        lines = interestPlan(toDb(hdr.VALUE_DATE), toDb(hdr.MATURITY_DATE), num(hdr.INTEREST_AMT))
+          .map((p) => ({ DUE_DATE: p.D, COMPONENT: "INTEREST", AMOUNT: p.A }));
+        lines.push({ DUE_DATE: hdr.MATURITY_DATE, COMPONENT: "PRINCIPAL", AMOUNT: hdr.PRINCIPAL_AMT });
       }
       await conn.query("DELETE FROM stl_sched WHERE STL_NO = ?", [stlNo]);
       const paidAll = hdr.STATUS === "SETTLED";
@@ -424,3 +467,5 @@ module.exports = function (connection) {
 
   return router;
 };
+
+module.exports.interestPlan = interestPlan; // also used by cashFlowApi.js (Cash Flow Forecast)
