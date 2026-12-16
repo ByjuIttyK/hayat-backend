@@ -11,9 +11,9 @@ const dbPort = '3306';
 const connection = mysql.createPool({
   host:     dbIp,
   port:     dbPort,
-  user:     'root',
-  password: 'Digital@65',
-  database: 'hayat',
+  user:     process.env.DB_USER     ||'root',
+  password: process.env.DB_PASSWORD ||'Digital@65',
+  database: process.env.DB_NAME     ||'hayat',
   waitForConnections: true,
   connectionLimit:    10,
   queueLimit:         0,

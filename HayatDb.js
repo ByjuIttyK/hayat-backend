@@ -60,7 +60,8 @@ app.use(function (req, res, next) {
 //  Commented on 22/2/2025 - end 
 // Create app server
 
-var server = app.listen(3001, '0.0.0.0', function () {
+//var server = app.listen(3001, '0.0.0.0', function () {
+  var server = app.listen(process.env.PORT || 3001, '0.0.0.0', function () {
   var host = server.address().address;
   var port = server.address().port;
 
