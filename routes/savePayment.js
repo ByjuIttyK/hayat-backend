@@ -159,6 +159,21 @@ module.exports = function (connection) {
     }
   });
 
+    // Transfer / Card Ref No and Date of one voucher (PvEnt EDIT / VIEW)
+  router.get('/pv-bank-trf/:tranType/:vchrNo', (req, res) => {
+    const sql = `
+      SELECT BANK_TRF_NO,
+             DATE_FORMAT(BANK_TRF_DATE, '%Y-%m-%d') AS BANK_TRF_DATE
+        FROM vouchers
+       WHERE TRAN_TYPE = ? AND VCHR_NO = ?`;
+    connection.query(sql, [req.params.tranType, req.params.vchrNo], (err, rows) => {
+      if (err) {
+        console.error('pv-bank-trf:', err);
+        return res.status(500).json({ error: 'Could not read the transfer reference' });
+      }
+      res.json(rows[0] || { BANK_TRF_NO: null, BANK_TRF_DATE: null });
+    });
+  });
   router.post("/save-payment", async (req, res) => {
     const {
       vchrData,

@@ -49,9 +49,20 @@
 //   vouchers header updated). A bank-charge JV is rebuilt whole when any of its lines is marked.
 //   Same rules as any change: a reconciled / settled voucher or one outside ac_period is refused.
 //   Ignored on Save; nothing is stored — the mark is for that Approve only.
+//
+// 17-Dec-2026 Bank transfer on RV / PV lines: Trf tick, Trf No, Trf Date (bank_st_batch_dtl.TRF_YN, TRF_NO,
+//   TRF_DATE) → vouchers.BANK_TRF_NO, BANK_TRF_DATE.  Needs bankStTrf.sql.
+//   Like Paid To, it is header text only: not in the voucher signature, so it never regenerates a voucher,
+//   and Save writes it straight onto a posted RV / PV. A line without a Trf No leaves the voucher's own
+//   value alone (it may have been typed in the voucher screen); it is cleared only when this batch had set it.
+//   POST /api/bank-st-entry/read-trf   (multipart, field "file")  → { trfNo, trfDate, amounts[] }
+//        A PDF that contains text is read here on the server, at once and without the AI. A photo, a scanned
+//        PDF, or a layout the server does not recognise goes to Gemini (GEMINI_API_KEY, as stlApi.js):
+//        GEMINI_MODEL first, then GEMINI_FALLBACK_MODEL if that is slow or busy. The file is not stored here.
 
 const express = require("express");
 const crypto = require("crypto");
+const multer = require("multer");
 const { parseRakStatement } = require("./rakStatementPdf");
 
 // ── CHECK THESE AGAINST YOUR DATABASE ─────────────────────────────────────────
@@ -67,6 +78,7 @@ const CFG = {
   RECO_TABLE: "gl_bank_txn_link",                 // Bank Reconciliation matches (TRAN_TYPE, VCHR_NO)
   CUR_LOCAL: "01",                                // vouchers.CUR_CODE of a local-currency (AED) voucher
   PAID_TO_LEN: 120,                               // vouchers.PAID_TO / bank_st_batch_dtl.PAID_TO
+  TRF_NO_LEN: 40,                                 // vouchers.BANK_TRF_NO / bank_st_batch_dtl.TRF_NO
 };
 // vouchers header: each value goes to the first of its candidate columns that exists in the table
 // (read from information_schema once), so the insert follows the real table.
@@ -89,8 +101,178 @@ const VOUCHER_FIELDS = {
   CUR_CODE:       ["CUR_CODE"],
   CONV_RATE:      ["CONV_RATE"],
   AMOUNT_FRGN:    ["AMOUNT_FRGN"],
+  BANK_TRF_NO:    ["BANK_TRF_NO"],
+  BANK_TRF_DATE:  ["BANK_TRF_DATE"],
 };
 // ──────────────────────────────────────────────────────────────────────────────
+
+// ── transfer note → Trf No / Trf Date (Gemini) ────────────────────────────────
+const noteUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+const GEMINI_FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || "gemini-3.5-flash-lite";
+const NOTE_WAIT = [25000, 40000];                  // ms allowed to the first and the second model
+const NOTE_MIME = ["application/pdf", "image/png", "image/jpeg", "image/webp"];
+const NOTE_PROMPT = `You are reading a UAE bank document for ONE money movement: a bank transfer note, fund transfer
+confirmation, remittance or credit advice, card payment receipt, or a loan settlement advice.
+Return ONLY a JSON object (null when not shown on the document; never guess):
+{
+ "REFS": array of { "LABEL", "VALUE" } - EVERY reference number printed on the document, with its label
+   exactly as printed, e.g. { "LABEL": "Our reference", "VALUE": "STL2602438322" },
+   { "LABEL": "Bank Reference Number", "VALUE": "LN11619632293801" },
+   { "LABEL": "Transaction Reference", "VALUE": "196887463" }. The value may be beside or below its label.
+ "TRF_NO": the one of these that the bank gave this transaction, whatever it is called on this bank's format.
+   Copy it exactly, with its letters and leading zeros, without spaces. It is NOT an account number, IBAN,
+   card number, customer id, tax registration number, invoice number, phone number, or the "Reason" /
+   "Purpose" of the payment.
+ "TRF_DATE": the date of the transaction (value date if shown, else the transaction date) as yyyy-mm-dd.
+   Dates written with numbers only are day first (dd/mm/yyyy).
+ "AMOUNTS": array of every money amount on the document, plain numbers without commas or currency
+}`;
+/** labels that hold the transfer no., best first; a label matching NOT_REF never does */
+const REF_LABELS = [
+  /trans(action|fer|\.)?\s*(ref|no|num|id)/i,          // Transaction Reference, Transfer No, Transaction ID
+  /bank('s)?\s*ref/i,                                  // Bank Reference Number
+  /our\s*ref/i,                                        // Our reference
+  /\b(ft|utr|rrn|swift|uetr)\b/i,                      // FT No, UTR
+  /(payment|remittance|advice|confirmation|receipt|approval|auth\w*)\s*(ref|no|num|code|id)/i,
+  /\bref(\b|erence|no|num)/i,                                            // Reference, Reference No, Ref #
+];
+const NOT_REF = /your|customer|client|account|a\/c|iban|card|invoice|tax|trn|beneficiary|purpose|reason/i;
+const cleanRef = (v) => String(v ?? "").replace(/\s+/g, "").replace(/^[:#-]+|[.,;:]+$/g, "");
+/** transfer no. from the references on the note: by label, else the AI's own choice */
+function pickTrfNo(ai) {
+  const refs = (Array.isArray(ai.REFS) ? ai.REFS : [])
+    .map(x => ({ label: String(x?.LABEL ?? ""), value: cleanRef(x?.VALUE) }))
+    .filter(x => /\d{3}/.test(x.value) && !NOT_REF.test(x.label));
+  for (const re of REF_LABELS) {
+    const hit = refs.find(x => re.test(x.label));
+    if (hit) return hit.value;
+  }
+  return cleanRef(ai.TRF_NO);
+}
+const MON = { JAN: 1, FEB: 2, MAR: 3, APR: 4, MAY: 5, JUN: 6, JUL: 7, AUG: 8, SEP: 9, OCT: 10, NOV: 11, DEC: 12 };
+/** yyyy-mm-dd, dd/mm/yyyy or dd-MON-yyyy → yyyy-mm-dd; null when it is not a real date */
+function noteDate(v) {
+  const s = String(v || "").trim();
+  let y, m, d, x;
+  if ((x = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/))) [, y, m, d] = x;
+  else if ((x = s.match(/^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})$/))) [, d, m, y] = x;
+  else if ((x = s.match(/^(\d{1,2})[-\s]([A-Za-z]{3})[A-Za-z]*[-\s,]+(\d{4})$/))) { [, d, m, y] = x; m = MON[m.toUpperCase()]; }
+  const t = new Date(Date.UTC(Number(y), Number(m) - 1, Number(d)));
+  if (isNaN(t) || t.getUTCMonth() !== Number(m) - 1 || t.getUTCDate() !== Number(d)) return null;
+  return t.toISOString().slice(0, 10);
+}
+
+/** text of a PDF as lines of cells: [[{ x, t }]] — a scanned PDF gives none */
+async function pdfCells(buf) {
+  const { getDocument } = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  const doc = await getDocument({ data: new Uint8Array(buf), verbosity: 0, useSystemFonts: true }).promise;
+  const lines = [];
+  try {
+    for (let p = 1; p <= Math.min(doc.numPages, 3); p++) {
+      const items = (await (await doc.getPage(p)).getTextContent()).items
+        .filter(i => i.str && i.str.trim()).map(i => ({ x: i.transform[4], y: i.transform[5], w: i.width, t: i.str }));
+      const rows = [];
+      for (const it of items.sort((a, b) => b.y - a.y)) {
+        const row = rows.find(q => Math.abs(q.y - it.y) < 3);
+        if (row) row.items.push(it); else rows.push({ y: it.y, items: [it] });
+      }
+      for (const { items: its } of rows) {
+        const cells = [];
+        let end = null;
+        for (const it of its.sort((a, b) => a.x - b.x)) {
+          const gap = end === null ? Infinity : it.x - end;
+          if (gap > 9) cells.push({ x: it.x, t: it.t });
+          else cells[cells.length - 1].t += (gap > 0.8 ? " " : "") + it.t;
+          end = it.x + it.w;
+        }
+        lines.push(cells.map(c => ({ x: c.x, t: c.t.replace(/\s+/g, " ").trim() })).filter(c => c.t));
+      }
+    }
+  } finally { await doc.destroy(); }
+  return lines;
+}
+/** { REFS, TRF_DATE, AMOUNTS } found by label in the text of a PDF (same shape as the AI's answer) */
+function readNoteText(lines) {
+  const isLabel = (t) => REF_LABELS.some(re => re.test(t)) && !/\d{3}/.test(t) && t.length < 60;
+  const valueOf = (t) => {
+    const m = String(t || "").match(/^[:#\s-]*([A-Z0-9][A-Z0-9/-]{4,39})[.,]?$/i);
+    return m && /\d{3}/.test(m[1]) && !noteDate(m[1]) ? m[1] : null;
+  };
+  const DATE = /(\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[/.-]\d{1,2}[/.-]\d{4}|\d{1,2}[-\s][A-Za-z]{3,9}[-\s,]+\d{4})/;
+  const REFS = [];
+  const dates = [];
+  lines.forEach((cells, i) => {
+    /** what stands to the right of cell k, else just below it */
+    const beside = (k, read) => {
+      const right = cells.slice(k + 1).find(c => !/^[:#-]$/.test(c.t));
+      const v = right ? read(right.t) : null;
+      if (v) return v;
+      for (const next of lines.slice(i + 1, i + 3)) {
+        const c = next.find(q => Math.abs(q.x - cells[k].x) < 25);
+        if (c) return read(c.t);
+      }
+      return null;
+    };
+    cells.forEach((c, k) => {
+      const m = c.t.match(/^(.*?[A-Za-z.)])\s*[:#]\s*(.+)$/);       // "label : value" in one cell
+      const label = m ? m[1] : c.t.replace(/[:#\s]+$/, "");
+      if (isLabel(label)) {
+        const v = m ? valueOf(m[2]) : beside(k, valueOf);
+        if (v) REFS.push({ LABEL: label.slice(-45), VALUE: v });
+      }
+      if (/date/i.test(label) && !/maturity|due|birth|expiry|print|statement/i.test(label) && label.length < 45) {
+        const read = (t) => noteDate((String(t).match(DATE) || [])[1]);
+        const d = m ? read(m[2]) : read(c.t) || beside(k, read);
+        if (d) dates.push({ d, rank: /value/i.test(label) ? 0 : /trans|payment|settle|credit|debit/i.test(label) ? 1 : 2 });
+      }
+    });
+  });
+  const all = lines.map(cs => cs.map(c => c.t).join("  ")).join("\n");
+  return {
+    REFS, TRF_NO: null,
+    TRF_DATE: dates.sort((a, b) => a.rank - b.rank)[0]?.d || null,
+    AMOUNTS: (all.match(/\d[\d,]*\.\d{2,3}(?!\d)/g) || []),
+  };
+}
+/** asks Gemini; a model that is slow, busy or withdrawn is followed by the second one */
+async function askGemini(mime, buf) {
+  const key = process.env.GEMINI_API_KEY;
+  if (!key) throw httpErr(500, "GEMINI_API_KEY is not set on the server");
+  const models = [...new Set([GEMINI_MODEL, GEMINI_FALLBACK_MODEL])];
+  let last = null;
+  for (let i = 0; i < 2; i++) {
+    const model = models[i] || models[0];
+    const t0 = Date.now();
+    try {
+      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+        signal: AbortSignal.timeout(NOTE_WAIT[i]),
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ inline_data: { mime_type: mime, data: buf.toString("base64") } }, { text: NOTE_PROMPT }] }],
+          generationConfig: {
+            responseMimeType: "application/json", temperature: 0,
+            ...(/^gemini-2\.5-flash/.test(model) ? { thinkingConfig: { thinkingBudget: 0 } } : {}),   // no "thinking": much faster
+          },
+        }),
+      });
+      const j = await r.json().catch((e) => { if (e.name === "TimeoutError") throw e; return {}; });
+      if (!r.ok) throw httpErr(502, j?.error?.message || `AI service error ${r.status}`);
+      const text = (j.candidates?.[0]?.content?.parts || []).map(p => p.text || "").join("");
+      let ai = null;
+      try { ai = JSON.parse(text.replace(/^\s*```(json)?/i, "").replace(/```\s*$/, "")); } catch { /* not JSON */ }
+      if (Array.isArray(ai)) ai = ai[0];
+      if (!ai) throw httpErr(422, "the AI could not read this document");
+      return ai;
+    } catch (e) {
+      last = e.name === "TimeoutError" ? httpErr(504, "the AI service did not answer in time")
+        : e.status ? e : httpErr(502, `the server cannot reach the AI service — check its internet connection (${e.cause?.code || e.message})`);
+      console.warn(`[bank-st-entry] read-trf ${model}: ${last.message} after ${Date.now() - t0} ms`);
+    }
+  }
+  throw last;
+}
 
 const POSTABLE = ["RV", "PV", "JV"];
 const isCustomer = (c) => /^.[A-Za-z]{2}/.test(c || "");
@@ -110,6 +292,15 @@ const voucherSig = (v) => crypto.createHash("sha1").update(JSON.stringify([
   v.tt, v.date, v.lines.map(l => [l.lineNo, l.accCode, lineAmt(l), l.vat ? 1 : 0, l.desc, l.ref, settleKey(l.settle)]),
 ])).digest("hex");
 
+/** bank transfer details — RV / PV lines only, and only while Trf is ticked */
+const trfOf = (l) => {
+  const on = !!l.trf && (l.type === "RV" || l.type === "PV");
+  return {
+    trf: on,
+    trfNo: on ? cut(String(l.trfNo ?? "").trim(), CFG.TRF_NO_LEN) || null : null,
+    trfDate: on ? isoDate(l.trfDate) : null,
+  };
+};
 /** a statement line from the screen → normalised */
 const normLine = (l, i) => ({
   lineNo: Number(l.lineNo) || i + 1,
@@ -124,6 +315,7 @@ const normLine = (l, i) => ({
   accCode: l.accCode ? cut(String(l.accCode).trim(), 20) : null,
   accHead: cut(l.accHead, 100) || null,
   paidTo: cut(String(l.paidTo ?? "").trim(), CFG.PAID_TO_LEN) || null,
+  ...trfOf(l),
   vat: !!l.vat,
   vchrDate: isoDate(l.vchrDate) || isoDate(l.txnDate || l.date),
   settle: Array.isArray(l.settle) ? l.settle.filter(s => Number(s.amt) > 0) : [],
@@ -136,6 +328,7 @@ const dtlToLine = (r) => ({
   lineNo: r.LINE_NO, txnDate: r.TXN_DATE, txnId: r.TXN_ID, chqNo: r.CHQ_NO, ref: r.REF_NO, desc: r.DESCRIPTION || "",
   debit: Number(r.DEBIT) || 0, credit: Number(r.CREDIT) || 0, type: r.LINE_TYPE, accCode: r.ACC_CODE, accHead: r.ACC_HEAD,
   paidTo: r.PAID_TO || null,
+  trf: r.TRF_YN === "Y", trfNo: r.TRF_NO || null, trfDate: r.TRF_DATE || null,
   vat: r.VAT_SPLIT === "Y", vchrDate: r.VCHR_DATE,
   settle: (() => { try { return JSON.parse(r.SETTLE_JSON || "[]"); } catch { return []; } })(),
   fromRule: r.FROM_RULE || "", sel: r.SELECTED === "Y",
@@ -205,6 +398,34 @@ module.exports = function (connection) {
         res.status(422).send(`Could not read the PDF: ${e.message}`);
       }
     });
+
+  // Transfer note (PDF / photo) → Trf No, Trf Date and the amounts on it. Nothing is stored.
+  const oneNote = (req, res, next) => noteUpload.single("file")(req, res, (e) =>
+    e ? res.status(400).send(e.code === "LIMIT_FILE_SIZE" ? "The note is larger than 10 MB" : e.message) : next());
+  router.post("/bank-st-entry/read-trf", oneNote, async (req, res) => {
+    try {
+      if (!req.file) throw httpErr(400, "No file received");
+      const mime = req.file.mimetype === "image/jpg" ? "image/jpeg" : req.file.mimetype;
+      if (!NOTE_MIME.includes(mime)) throw httpErr(400, "Only a PDF, PNG, JPG or WEBP note can be read");
+      // 1) the PDF's own text   2) Gemini
+      let note = null;
+      if (mime === "application/pdf") {
+        try { note = readNoteText(await pdfCells(req.file.buffer)); }
+        catch (e) { console.warn(`[bank-st-entry] read-trf: PDF text not read (${e.message})`); }
+      }
+      const complete = note && pickTrfNo(note) && note.TRF_DATE;
+      let ai = note;
+      if (!complete) {
+        try { ai = await askGemini(mime, req.file.buffer); }
+        catch (e) { if (!note || !pickTrfNo(note)) throw e; }     // number found in the text: use it without the date
+      }
+      res.json({
+        trfNo: cut(pickTrfNo(ai), CFG.TRF_NO_LEN),
+        trfDate: noteDate(ai.TRF_DATE) || "",
+        amounts: (Array.isArray(ai.AMOUNTS) ? ai.AMOUNTS : []).map(a => Number(String(a).replace(/[^0-9.-]/g, ""))).filter(a => a > 0).map(r2),
+      });
+    } catch (e) { fail(res, e); }
+  });
 
   router.get("/bank-st-entry/config", async (_req, res) => {
     try {
@@ -343,7 +564,7 @@ module.exports = function (connection) {
   async function loadLines(conn, batchNo) {
     const [rows] = await conn.query(
       `SELECT LINE_NO, DATE_FORMAT(TXN_DATE,'%Y-%m-%d') AS TXN_DATE, TXN_ID, CHQ_NO, REF_NO, DESCRIPTION, DEBIT, CREDIT,
-              LINE_TYPE, ACC_CODE, ACC_HEAD, PAID_TO, VAT_SPLIT, DATE_FORMAT(VCHR_DATE,'%Y-%m-%d') AS VCHR_DATE, SETTLE_JSON,
+              LINE_TYPE, ACC_CODE, ACC_HEAD, PAID_TO, TRF_YN, TRF_NO, DATE_FORMAT(TRF_DATE,'%Y-%m-%d') AS TRF_DATE, VAT_SPLIT, DATE_FORMAT(VCHR_DATE,'%Y-%m-%d') AS VCHR_DATE, SETTLE_JSON,
               FROM_RULE, SELECTED, TRAN_TYPE, VCHR_NO, POSTED_SIG
          FROM bank_st_batch_dtl WHERE BATCH_NO = ? ORDER BY LINE_NO`, [batchNo]);
     return rows.map(dtlToLine);
@@ -648,27 +869,30 @@ module.exports = function (connection) {
     const rows = lines.sort((a, b) => a.lineNo - b.lineNo).map(l => {
       const p = postedOf.get(l.lineNo) || {};
       return [batchNo, l.lineNo, l.txnDate, l.txnId, l.chqNo, l.ref, l.desc, l.debit, l.credit, l.type, l.accCode, l.accHead,
-        l.paidTo || null, l.vat ? "Y" : "N", l.vchrDate, JSON.stringify(l.settle || []), l.fromRule, l.sel ? "Y" : "N",
+        l.paidTo || null, l.trf ? "Y" : "N", l.trfNo || null, l.trfDate || null, l.vat ? "Y" : "N", l.vchrDate, JSON.stringify(l.settle || []), l.fromRule, l.sel ? "Y" : "N",
         p.tranType || null, p.vchrNo || null, p.postedSig || null];
     });
     for (let i = 0; i < rows.length; i += 200) {
       const part = rows.slice(i, i + 200);
       await conn.query(
         `INSERT INTO bank_st_batch_dtl (BATCH_NO, LINE_NO, TXN_DATE, TXN_ID, CHQ_NO, REF_NO, DESCRIPTION, DEBIT, CREDIT, LINE_TYPE,
-                                        ACC_CODE, ACC_HEAD, PAID_TO, VAT_SPLIT, VCHR_DATE, SETTLE_JSON, FROM_RULE, SELECTED, TRAN_TYPE, VCHR_NO, POSTED_SIG)
+                                        ACC_CODE, ACC_HEAD, PAID_TO, TRF_YN, TRF_NO, TRF_DATE, VAT_SPLIT, VCHR_DATE, SETTLE_JSON, FROM_RULE, SELECTED, TRAN_TYPE, VCHR_NO, POSTED_SIG)
          VALUES ?`, [part]);
     }
 
     // ---- vouchers header of the batch's RV / PV (09-Dec-2026) ----
     //   Approve: every RV / PV of the plan gets its full header (Dr / Cr a/c, amount, currency, Paid To).
-    //   Save:    only Paid To of an already posted PV (accounts / amounts change only through Approve).
+    //   Save:    only Paid To (PV) and the bank transfer no. / date of an already posted RV / PV
+    //            (accounts / amounts change only through Approve).
+    // vouchers whose transfer no. was set by this batch — these are cleared when it is taken off the line
+    const trfSet = new Set(oldLines.filter(l => l.vchrNo && l.trfNo).map(l => keyOf(l.tranType, l.vchrNo)));
     if (approve) {
-      for (const v of plan.vouchers) if (v.kind !== "JV" && v.no) await setVoucherHdr(conn, v, bankCode, false);
+      for (const v of plan.vouchers) if (v.kind !== "JV" && v.no) await setVoucherHdr(conn, v, bankCode, false, trfSet);
     } else {
       for (const l of lines) {
         const p = postedOf.get(l.lineNo);
-        if (p && p.vchrNo && p.tranType === CFG.TT.PV && l.type === "PV")
-          await setVoucherHdr(conn, { kind: "PV", tt: p.tranType, no: p.vchrNo, lines: [l] }, bankCode, true);
+        if (p && p.vchrNo && (l.type === "RV" || l.type === "PV") && p.tranType === CFG.TT[l.type])
+          await setVoucherHdr(conn, { kind: l.type, tt: p.tranType, no: p.vchrNo, lines: [l] }, bankCode, true, trfSet);
       }
     }
 
@@ -696,16 +920,21 @@ module.exports = function (connection) {
 
   /**
    * vouchers header of one RV / PV: ACC_CODE = Dr a/c, CUST_CODE = Cr a/c, AMOUNT, AED currency, Paid To.
-   * paidToOnly: just PAID_TO (Save of a posted PV). Columns missing in vouchers are skipped.
+   * textOnly: just PAID_TO and the bank transfer no. / date (Save of a posted RV / PV).
+   * trfSet: keys of vouchers whose transfer no. this batch had set. Columns missing in vouchers are skipped.
    */
-  async function setVoucherHdr(conn, v, bankCode, paidToOnly) {
+  async function setVoucherHdr(conn, v, bankCode, textOnly, trfSet) {
     const vmap = await getVoucherMap(conn);
     const l = v.lines[0];
     const amt = lineAmt(l);
     const paidTo = v.kind === "PV" ? cut(l.paidTo || l.accHead || "", CFG.PAID_TO_LEN) || null : undefined;
-    const vals = paidToOnly
-      ? { PAID_TO: paidTo }
+    const trf = l.trf && l.trfNo ? { BANK_TRF_NO: l.trfNo, BANK_TRF_DATE: l.trfDate || null }
+      : trfSet && trfSet.has(keyOf(v.tt, v.no)) ? { BANK_TRF_NO: null, BANK_TRF_DATE: null } : {};
+    if (trf.BANK_TRF_NO && !vmap.BANK_TRF_NO) throw httpErr(500, "vouchers.BANK_TRF_NO is missing — run bankStTrf.sql and restart the backend");
+    const vals = textOnly
+      ? { PAID_TO: paidTo, ...trf }
       : {
+          ...trf,
           ACC_CODE: v.kind === "RV" ? bankCode : l.accCode,  // Dr
           CUST_CODE: v.kind === "RV" ? l.accCode : bankCode, // Cr
           AMOUNT: amt,
@@ -939,5 +1168,6 @@ module.exports = function (connection) {
     }
   });
   router.planPosting = planPosting; // exposed for tests
+  router.readNote = async (buf) => { const n = readNoteText(await pdfCells(buf)); return { ...n, pick: pickTrfNo(n) }; };
   return router;
 };
