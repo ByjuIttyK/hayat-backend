@@ -8073,3 +8073,12 @@ app.use("/api", require("./routes/kpiCardApi")(connection));
 //
 app.use("/api", require("./routes/collOsInvApi")(connection));
 //
+const packingListApi = require("./routes/packingListApi");
+app.use("/api", packingListApi(connection));
+//
+const empFilesApi = require("./routes/empFilesApi");
+app.use("/api", empFilesApi(connection));
+//
+const exportInvApi = require("./routes/exportInvApi");
+app.use("/api", exportInvApi(connection));
+//

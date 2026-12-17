@@ -11,7 +11,7 @@
                 adjusted) — shown as information, not proposed.
         taken : invoices already in another Draft/Approved proposal.
    GET  /api/pay-prop/list                       proposals, newest first
-   GET  /api/pay-prop/:no                        header + lines; CUR_BAL = outstanding now
+   GET  /api/pay-prop/:no                        header + lines; CUR_BAL = payable now
                                                  (a line is settled once CUR_BAL <= INV_BAL - PAY_AMT)
    POST /api/pay-prop/save    { PROP_NO|null, PROP_DATE, PAY_BY_DATE, DUE_BASIS, REMARKS, lines:[…] }
         Draft only. New proposal gets MAX(PROP_NO)+1.
@@ -36,23 +36,66 @@ module.exports = function (connection) {
     res.status(500).json({ message: err.sqlMessage || err.message });
   };
 
+  /* ── What is really payable ──
+     Open invoices (v_sup_unpaid_inv) limited to the supplier's ledger balance. Payments posted but not
+     settled against an invoice (on account in rcp_on_acc, or with no settlement record at all) are in the
+     ledger, so they are taken off here: the oldest invoices are treated as paid first.
+     Ledger = credits up to asOn less ALL debits, so a payment made after an old draft's date still counts.
+     inv[].BAL = payable amount, unadj = debit not yet adjusted per supplier (already deducted, shown for information). */
+  async function openPayable(asOn, sups) {
+    if (sups && !sups.length) return { inv: [], unadj: {} };
+    const rows = await q(
+      `SELECT v.Acc_code AS SUP_CODE, s.SUP_NAME, s.CR_PERIOD, s.CASHFLOW_CRDAYS,
+              v.Vchr_no AS VCHR_NO, v.Tran_type AS TRAN_TYPE,
+              DATE_FORMAT(COALESCE(MIN(CASE WHEN v.Cr_amt > 0 THEN v.Datte END), MIN(v.Datte)), '%Y-%m-%d') AS INV_DATE,
+              SUM(v.Cr_amt) - SUM(v.Dr_amt) AS BAL
+         FROM v_sup_unpaid_inv v
+         JOIN sup_mst s ON s.SUP_CODE = v.Acc_code
+        WHERE v.Datte <= ?${sups ? " AND v.Acc_code IN (?)" : ""}
+        GROUP BY v.Acc_code, s.SUP_NAME, s.CR_PERIOD, s.CASHFLOW_CRDAYS, v.Vchr_no, v.Tran_type
+       HAVING ABS(BAL) >= 0.005`,
+      sups ? [asOn, sups] : [asOn]);
+    const led = await q(
+      `SELECT t.ACC_CODE, SUM(CASE WHEN t.DB_CR = 'C' THEN CASE WHEN t.DATTE <= ? THEN IFNULL(t.AMOUNT,0) ELSE 0 END
+                                   ELSE -IFNULL(t.AMOUNT,0) END) AS B
+         FROM tran_acc t JOIN sup_mst s ON s.SUP_CODE = t.ACC_CODE
+        ${sups ? "WHERE t.ACC_CODE IN (?)" : ""}
+        GROUP BY t.ACC_CODE`,
+      sups ? [asOn, sups] : [asOn]);
+    const room = new Map();
+    for (const l of led) { const c = String(l.ACC_CODE).trim(); room.set(c, (room.get(c) || 0) + (Number(l.B) || 0)); }
+
+    const inv = [], unadj = {};
+    rows.sort((a, b) => String(b.INV_DATE).localeCompare(String(a.INV_DATE)) || String(b.VCHR_NO).localeCompare(String(a.VCHR_NO)));
+    for (const r of rows) {                                    // newest first
+      const bal = Math.round(Number(r.BAL) * 100) / 100;
+      if (bal < 0) { unadj[r.SUP_CODE] = Math.round(((unadj[r.SUP_CODE] || 0) - bal) * 100) / 100; continue; }
+      const c = String(r.SUP_CODE).trim();
+      const left = room.get(c) || 0;
+      const pay = left < 1 ? 0 : Math.round(Math.min(left, bal) * 100) / 100;      // under 1.00 = rounding difference
+      room.set(c, left - pay);
+      if (pay < 0.005) continue;                               // already paid in the ledger
+      inv.push({
+        SUP_CODE: r.SUP_CODE, SUP_NAME: r.SUP_NAME,
+        CR_PERIOD: r.CR_PERIOD == null ? null : Number(r.CR_PERIOD),
+        CASHFLOW_CRDAYS: r.CASHFLOW_CRDAYS == null ? null : Number(r.CASHFLOW_CRDAYS),
+        VCHR_NO: String(r.VCHR_NO), TRAN_TYPE: String(r.TRAN_TYPE), INV_DATE: r.INV_DATE, BAL: pay,
+      });
+    }
+    inv.sort((a, b) => String(a.SUP_NAME).localeCompare(String(b.SUP_NAME)) || a.INV_DATE.localeCompare(b.INV_DATE) || a.VCHR_NO.localeCompare(b.VCHR_NO));
+    return { inv, unadj };
+  }
+  const currentBal = async (codes) => {
+    const { inv } = await openPayable("2999-12-31", [...new Set(codes)]);
+    return new Map(inv.map((i) => [`${String(i.SUP_CODE).trim()}|${i.TRAN_TYPE}|${i.VCHR_NO}`, i.BAL]));
+  };
+
   /* ── Unpaid invoices ── */
   router.get("/pay-prop/due", async (req, res) => {
     try {
       const asOn = isoOk(req.query.as_on) ? req.query.as_on : new Date().toISOString().slice(0, 10);
       const exclude = Number(req.query.exclude) || 0;
-      const rows = await q(
-        `SELECT v.Acc_code AS SUP_CODE, s.SUP_NAME, s.CR_PERIOD, s.CASHFLOW_CRDAYS,
-                v.Vchr_no AS VCHR_NO, v.Tran_type AS TRAN_TYPE,
-                DATE_FORMAT(v.Datte, '%Y-%m-%d') AS INV_DATE,
-                SUM(v.Cr_amt) - SUM(v.Dr_amt) AS BAL
-           FROM v_sup_unpaid_inv v
-           JOIN sup_mst s ON s.SUP_CODE = v.Acc_code
-          WHERE v.Datte <= ?
-          GROUP BY v.Acc_code, s.SUP_NAME, s.CR_PERIOD, s.CASHFLOW_CRDAYS, v.Vchr_no, v.Tran_type, v.Datte
-         HAVING ABS(BAL) >= 0.005
-          ORDER BY s.SUP_NAME, v.Datte, v.Vchr_no`,
-        [asOn]);
+      const { inv, unadj } = await openPayable(asOn);
       const taken = await q(
         `SELECT d.SUP_CODE, d.VCHR_NO, d.TRAN_TYPE, DATE_FORMAT(d.INV_DATE, '%Y-%m-%d') AS INV_DATE,
                 h.PROP_NO, h.STATUS
@@ -61,20 +104,6 @@ module.exports = function (connection) {
           WHERE h.STATUS IN ('D','A') AND h.PROP_NO <> ?`,
         [exclude]);
 
-      const inv = [], unadj = {};
-      for (const r of rows) {
-        const bal = Math.round(Number(r.BAL) * 100) / 100;
-        if (bal > 0) {
-          inv.push({
-            SUP_CODE: r.SUP_CODE, SUP_NAME: r.SUP_NAME,
-            CR_PERIOD: r.CR_PERIOD == null ? null : Number(r.CR_PERIOD),
-            CASHFLOW_CRDAYS: r.CASHFLOW_CRDAYS == null ? null : Number(r.CASHFLOW_CRDAYS),
-            VCHR_NO: String(r.VCHR_NO), TRAN_TYPE: String(r.TRAN_TYPE), INV_DATE: r.INV_DATE, BAL: bal,
-          });
-        } else {
-          unadj[r.SUP_CODE] = Math.round(((unadj[r.SUP_CODE] || 0) - bal) * 100) / 100;
-        }
-      }
       res.json({ asOn, rows: inv, unadj,
         taken: taken.map((t) => ({ ...t, VCHR_NO: String(t.VCHR_NO), TRAN_TYPE: String(t.TRAN_TYPE) })) });
     } catch (err) { fail(res, "pay-prop/due:", err); }
@@ -107,19 +136,14 @@ module.exports = function (connection) {
       const lines = await q(
         `SELECT d.LINE_NO, d.SUP_CODE, s.SUP_NAME, d.VCHR_NO, d.TRAN_TYPE,
                 DATE_FORMAT(d.INV_DATE,'%Y-%m-%d') AS INV_DATE, DATE_FORMAT(d.DUE_DATE,'%Y-%m-%d') AS DUE_DATE,
-                d.INV_BAL, d.PAY_AMT, d.LINE_NOTE, COALESCE(u.CUR_BAL, 0) AS CUR_BAL
-           FROM pay_prop_dtl d
-           LEFT JOIN sup_mst s ON s.SUP_CODE = d.SUP_CODE
-           LEFT JOIN (SELECT v.Acc_code, v.Vchr_no, v.Tran_type, SUM(v.Cr_amt) - SUM(v.Dr_amt) AS CUR_BAL
-                        FROM v_sup_unpaid_inv v
-                       WHERE v.Acc_code IN (SELECT SUP_CODE FROM pay_prop_dtl WHERE PROP_NO = ?)
-                       GROUP BY v.Acc_code, v.Vchr_no, v.Tran_type) u
-                  ON u.Acc_code = d.SUP_CODE AND u.Vchr_no = d.VCHR_NO AND u.Tran_type = d.TRAN_TYPE
-          WHERE d.PROP_NO = ? ORDER BY s.SUP_NAME, d.INV_DATE, d.VCHR_NO`, [no, no]);
+                d.INV_BAL, d.PAY_AMT, d.LINE_NOTE
+           FROM pay_prop_dtl d LEFT JOIN sup_mst s ON s.SUP_CODE = d.SUP_CODE
+          WHERE d.PROP_NO = ? ORDER BY s.SUP_NAME, d.INV_DATE, d.VCHR_NO`, [no]);
+      const cur = await currentBal(lines.map((l) => String(l.SUP_CODE).trim()));
       res.json({ hdr: { ...hdr, TOTAL_AMT: Number(hdr.TOTAL_AMT) },
         lines: lines.map((l) => ({ ...l, VCHR_NO: String(l.VCHR_NO), TRAN_TYPE: String(l.TRAN_TYPE),
           INV_BAL: Number(l.INV_BAL), PAY_AMT: Number(l.PAY_AMT),
-          CUR_BAL: Math.round(Number(l.CUR_BAL) * 100) / 100 })) });
+          CUR_BAL: cur.get(`${String(l.SUP_CODE).trim()}|${l.TRAN_TYPE}|${l.VCHR_NO}`) || 0 })) });
     } catch (err) { fail(res, "pay-prop/get:", err); }
   });
 
@@ -205,6 +229,12 @@ module.exports = function (connection) {
       if (!h) return res.status(404).json({ message: `Proposal ${no} not found.` });
       if (!MOVES[to].includes(h.STATUS))
         return res.status(400).json({ message: `A ${STATUS_NAME[h.STATUS] || h.STATUS} proposal can't be set to ${STATUS_NAME[to]}.` });
+      if (to === "A") {                                        // never approve more than is payable now
+        const ls = await q("SELECT SUP_CODE, VCHR_NO, TRAN_TYPE, PAY_AMT FROM pay_prop_dtl WHERE PROP_NO = ?", [no]);
+        const cur = await currentBal(ls.map((l) => String(l.SUP_CODE).trim()));
+        const bad = ls.filter((l) => Number(l.PAY_AMT) > (cur.get(`${String(l.SUP_CODE).trim()}|${l.TRAN_TYPE}|${l.VCHR_NO}`) || 0) + 0.005);
+        if (bad.length) return res.status(400).json({ message: `Not approved — already paid (fully or partly) as per the ledger: ${bad.slice(0, 8).map((l) => l.VCHR_NO).join(", ")}${bad.length > 8 ? " …" : ""}. Reopen the draft, correct these and save.` });
+      }
       const user = userOf(req);
       const extra = to === "A" ? ", APPROVED_BY = ?, APPROVED_ON = NOW()"
         : to === "D" ? ", APPROVED_BY = NULL, APPROVED_ON = NULL"

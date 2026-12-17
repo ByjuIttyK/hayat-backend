@@ -262,6 +262,26 @@ module.exports = function (connection) {
     throw lastErr;
   }
 
+  /* Open invoices can never be more than the party's ledger balance. Payments / advances posted but
+     not yet settled against an invoice are taken off the oldest invoices first.
+     rows: [{ C, R, D, A }]   side: "C" suppliers, "D" customers   reserve: Map(code → amount already counted elsewhere) */
+  async function capToLedger(rows, side, today, reserve = new Map()) {
+    const led = await q(`SELECT ACC_CODE, SUM(CASE WHEN DB_CR = ? THEN IFNULL(AMOUNT,0) ELSE -IFNULL(AMOUNT,0) END) AS B
+                           FROM tran_acc WHERE DATTE <= ? GROUP BY ACC_CODE`, [side, today]);
+    const room = new Map();
+    for (const l of led) { const c = String(l.ACC_CODE ?? "").trim(); room.set(c, (room.get(c) || 0) + (Number(l.B) || 0)); }
+    for (const [c, a] of reserve) room.set(c, (room.get(c) || 0) - a);
+    const kept = [], cut = new Map();
+    for (const r of [...rows].sort((a, b) => b.D.localeCompare(a.D))) {      // newest first = oldest are treated as paid
+      const left = room.get(r.C) || 0;
+      const take = left < 1 ? 0 : Math.min(left, r.A);                       // under 1.00 = rounding difference
+      room.set(r.C, left - take);
+      if (take > 0.005) kept.push({ ...r, A: r2(take) });
+      if (r.A - take > 0.005) cut.set(r.C, (cut.get(r.C) || 0) + r.A - take);
+    }
+    return { kept, cutParties: cut.size, cutAmt: r2([...cut.values()].reduce((s, v) => s + v, 0)) };
+  }
+
   router.get("/cf/forecast", async (req, res) => {
     const warn = [];
     try {
@@ -287,7 +307,7 @@ module.exports = function (connection) {
 
       /* customers: open invoices, then promises */
       let cinv = [];
-      try { cinv = await customerOpen(today); } catch (e) { warn.push(`Customer open invoices not read (${e.sqlMessage || e.message}).`); }
+      try { cinv = (await capToLedger(await customerOpen(today), "D", today)).kept; } catch (e) { warn.push(`Customer open invoices not read (${e.sqlMessage || e.message}).`); }
       let proms = [];
       try {
         proms = await q(`SELECT CUST_CODE, DATE_FORMAT(PROMISE_DATE,'%Y-%m-%d') AS D, PROMISE_AMT AS A FROM coll_followup WHERE PROMISE_STATUS = 'O'`);
@@ -348,17 +368,26 @@ module.exports = function (connection) {
         }
       } catch { /* Payment Advice not installed */ }
       try {
-        const sinv = await q(`SELECT Acc_code, Vchr_no, Tran_type, DATE_FORMAT(Datte,'%Y-%m-%d') AS D, SUM(Cr_amt) - SUM(Dr_amt) AS BAL
-                                FROM v_sup_unpaid_inv WHERE Datte <= ? GROUP BY Acc_code, Vchr_no, Tran_type, Datte HAVING BAL > 0.005`, [today]);
+        const sinv = await q(`SELECT Acc_code, Vchr_no, Tran_type,
+                                     DATE_FORMAT(COALESCE(MIN(CASE WHEN Cr_amt > 0 THEN Datte END), MIN(Datte)),'%Y-%m-%d') AS D,
+                                     SUM(Cr_amt) - SUM(Dr_amt) AS BAL
+                                FROM v_sup_unpaid_inv WHERE Datte <= ?
+                               GROUP BY Acc_code, Vchr_no, Tran_type HAVING BAL > 0.005`, [today]);
+        const open = [], advBy = new Map();
+        for (const [k, a] of adviced) { const c = k.split("|")[0]; advBy.set(c, (advBy.get(c) || 0) + a); }
         for (const iv of sinv) {
-          const code = String(iv.Acc_code).trim();
-          const amt = Number(iv.BAL) - (adviced.get(`${code}|${iv.Tran_type}|${iv.Vchr_no}`) || 0);
-          if (amt <= 0.005) continue;
-          const s = sMap.get(code);
+          const C = String(iv.Acc_code).trim();
+          const A = Number(iv.BAL) - (adviced.get(`${C}|${iv.Tran_type}|${iv.Vchr_no}`) || 0);
+          if (A > 0.005 && iv.D) open.push({ C, R: String(iv.Vchr_no), D: iv.D, A });
+        }
+        const cap = await capToLedger(open, "C", today, advBy);
+        if (cap.cutParties) warn.push(`${cap.cutParties} supplier(s): ${cap.cutAmt.toFixed(2)} of open invoices is already paid in the ledger but not settled — left out of the forecast.`);
+        for (const iv of cap.kept) {
+          const s = sMap.get(iv.C);
           const cd = s?.CASHFLOW_CRDAYS != null ? Number(s.CASHFLOW_CRDAYS) : s?.CR_PERIOD != null ? Number(s.CR_PERIOD) : Number(st.SUP_DAYS);
           let due = addD(iv.D, cd);
           if (due < today) due = today;
-          if (due <= end) push("OUT_SUP", due, code, s?.SUP_NAME || code, `Inv ${iv.Vchr_no} · ${iv.D}`, amt);
+          if (due <= end) push("OUT_SUP", due, iv.C, s?.SUP_NAME || iv.C, `Inv ${iv.R} · ${iv.D}`, iv.A);
         }
       } catch (e) { warn.push(`Supplier open invoices not read (${e.sqlMessage || e.message}).`); }
 
