@@ -261,3 +261,5 @@ function factory(connection) {
 
 module.exports = factory;
 module.exports.assertNotApproved = assertNotApproved;
+// used by routes/phoneApprovalApi.js, so the phone follows the same rule and rights
+Object.assign(module.exports, { canApprove, needingApproval, whoIs });
