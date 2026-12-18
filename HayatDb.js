@@ -8087,3 +8087,4 @@ app.use("/api", ngpRetApi(connection));
 //
 app.use("/api", authMiddleware, require("./routes/pvMiniLedger")(connection));
 //
+app.use("/api", require("./routes/phoneApprovalApi")(connection));
