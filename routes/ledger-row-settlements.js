@@ -6,11 +6,11 @@
 //
 // The direction of the join depends on the voucher's TRAN_TYPE:
 //
-//   RV / PV / JV  (01, 03, 02, 04, 05)
+//   RV / PV / JV  (01, 03, 02, 04, 05) and Purchase Return (11)
 //        The voucher is the SOURCE of the settlement (money in/out), so
 //        match  adj_dtl.SOURCE_TYPE + adj_dtl.SOURCE_DOC
 //        and DISPLAY the settled side (STLD_TYPE / STLD_DOC) — i.e. which
-//        invoices this receipt/payment/JV settled.
+//        invoices this receipt/payment/JV/return settled.
 //
 //   Sales (06) / Purchase (07)
 //        The voucher is the INVOICE being settled, so
@@ -29,7 +29,7 @@
 const express = require("express");
 
 // TRAN_TYPEs where the voucher is the SOURCE side of adj_dtl
-const SOURCE_SIDE_TYPES = ["01", "02", "03", "04", "05"];
+const SOURCE_SIDE_TYPES = ["01", "02", "03", "04", "05", "11"];
 // TRAN_TYPEs where the voucher is the SETTLED side of adj_dtl
 const STLD_SIDE_TYPES = ["06", "07"];
 

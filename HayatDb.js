@@ -8082,3 +8082,8 @@ app.use("/api", empFilesApi(connection));
 const exportInvApi = require("./routes/exportInvApi");
 app.use("/api", exportInvApi(connection));
 //
+const ngpRetApi = require("./routes/ngpRetApi");
+app.use("/api", ngpRetApi(connection));
+//
+app.use("/api", authMiddleware, require("./routes/pvMiniLedger")(connection));
+//

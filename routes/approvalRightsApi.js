@@ -21,6 +21,7 @@ const authMiddleware = require("../middleware/authMiddleware");
 /** Documents that go through approval. Add a row when another screen gets approval. */
 const MODULES = [
   { code: "PRETNS", name: "Purchase Return [Non-Stock]", note: "Approving posts the A/c entry" },
+  { code: "NGPRET", name: "Purchase Return [Non-Goods]" },
 ];
 
 const s = (v) => String(v ?? "").trim();

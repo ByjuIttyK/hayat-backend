@@ -93,5 +93,30 @@ module.exports = function (connection) {
     }
   });
 
+router.get("/quot-panel-jobs", (req, res) => {
+  const base = String(req.query.quot || "").trim().split("/")[0];
+  const job = String(req.query.job || "").trim();
+  if (!base) return res.json([]);
+  connection.query(
+    `SELECT LPAD(TRIM(p.SR_NO), 4, '0') AS PANEL_NO,
+            GROUP_CONCAT(DISTINCT j.JOB_NO ORDER BY j.JOB_NO SEPARATOR ', ') AS JOBS
+       FROM job_card j
+       JOIN job_panels p ON p.JOB_NO = j.JOB_NO
+      WHERE (j.QUOT_REF = ? OR j.QUOT_REF LIKE CONCAT(?, '/%'))
+        AND j.JOB_NO <> ?
+        AND IFNULL(j.CANCEL_IND, 'N') <> 'Y'
+        AND TRIM(IFNULL(p.SR_NO, '')) <> ''
+      GROUP BY LPAD(TRIM(p.SR_NO), 4, '0')`,
+    [base, base, job],
+    (err, rows) => {
+      if (err) {
+        console.error("quot-panel-jobs error", err);
+        return res.status(500).json({ message: "Query error" });
+      }
+      res.json(rows);
+    }
+  );
+});
+
   return router;
 };
