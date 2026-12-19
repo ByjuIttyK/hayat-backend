@@ -2,10 +2,12 @@
 // Management KPI card for the home screen (HomeKpiSection.tsx).
 // Register in HayatDb.js:  app.use("/api", require("./routes/kpiCardApi")(connection));
 //
-// GET /api/kpi-card?asOn=YYYY-MM-DD[&section=KPI|STORES][&refresh=1]
+// GET /api/kpi-card?asOn=YYYY-MM-DD|TODAY[&section=KPI|STORES][&refresh=1]
 //   asOn    : a month-end; default = last completed month-end
+//             TODAY = live figures up to today, worked out from tran_acc on every call and never stored in
+//             kpi_snapshot; trend = last 5 month-ends + today, compared with the last month-end (19-Dec-2026)
 //   section : KPI (Management KPIs row) or STORES (W.I.P.)
-//   refresh : recalculate the 6 month-ends instead of reading kpi_snapshot
+//   refresh : recalculate the month-ends instead of reading kpi_snapshot
 //
 // Access: the user needs View on "mgmtkpi" (the section) AND on the tile's ACCESS_KEY
 // (kpi_cash, kpi_dso, ...). Tiles the user may not view are never sent. Role admin sees all.
@@ -35,6 +37,9 @@ function lastCompletedMonthEnd() {
   const now = new Date();
   return iso(monthEnd(now.getFullYear(), now.getMonth()));
 }
+/** today's date in the UAE, whatever time zone the server runs in */
+const TZ = process.env.APP_TZ || "Asia/Dubai";
+const todayIso = () => new Intl.DateTimeFormat("en-CA", { timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
 function sixMonthEnds(asOn) {
   const [y, m] = asOn.split("-").map(Number);
   const out = [];
@@ -46,10 +51,11 @@ const r2 = (v) => (v == null ? null : Math.round(v * 100) / 100);
 
 // Pure arithmetic: class totals -> KPI values + the detail the popup shows.
 // g[cls] = { bal, dr90, cr90, mth }, cashRows = [{ code, head, bal }]
-function buildKpis(g, cashRows, asOn) {
+// live: asOn is today, so the month's figures (gross margin) run from the 1st to today
+function buildKpis(g, cashRows, asOn, live = false) {
   const from = addDays(asOn, -89);
   const win = `${dmy(from)} – ${dmy(asOn)}`;
-  const monthName = `${MON[+asOn.slice(5, 7) - 1]} ${asOn.slice(0, 4)}`;
+  const monthName = live ? `${dmy(asOn.slice(0, 8) + "01")} – ${dmy(asOn)}` : `${MON[+asOn.slice(5, 7) - 1]} ${asOn.slice(0, 4)}`;
   const A = (label, value, sub) => ({ label, sub: sub || null, value: r2(value), kind: "amt" });
   const N = (label, value, sub) => ({ label, sub: sub || null, value, kind: "num" });
 
@@ -124,7 +130,7 @@ function kpiRouter(connection) {
   const router = express.Router();
   const db = connection.promise ? connection.promise() : connection;
 
-  async function computeMonth(asOn) {
+  async function computeMonth(asOn, live = false) {
     const d90 = addDays(asOn, -90);
     const mStart = asOn.slice(0, 8) + "01";
     const [rows] = await db.query(
@@ -164,7 +170,7 @@ function kpiRouter(connection) {
     ["CASH", "AR", "AP", "INV", "WIP", "CA", "CL", "SALES", "COGS"].forEach(get);
     rows.forEach((r) => Object.assign(get(r.cls), { bal: +r.bal || 0, dr90: +r.dr90 || 0, cr90: +r.cr90 || 0, mth: +r.mth || 0 }));
     opRows.forEach((r) => { get(r.cls).bal += +r.opb || 0; });
-    return buildKpis(g, cashRows.map((c) => ({ code: c.code, head: c.head, bal: +c.bal || 0 })), asOn);
+    return buildKpis(g, cashRows.map((c) => ({ code: c.code, head: c.head, bal: +c.bal || 0 })), asOn, live);
   }
 
   async function ensureMonth(asOn, force, user) {
@@ -199,9 +205,13 @@ function kpiRouter(connection) {
       if (!may(SECTION_KEY)) return res.json({ allowed: false, tiles: [] });
 
       let asOn = String(req.query.asOn || "");
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(asOn)) asOn = lastCompletedMonthEnd();
-      const [y, m] = asOn.split("-").map(Number);
-      asOn = iso(monthEnd(y, m));
+      const live = asOn.toUpperCase() === "TODAY";
+      if (live) asOn = todayIso();
+      else {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(asOn)) asOn = lastCompletedMonthEnd();
+        const [y, m] = asOn.split("-").map(Number);
+        asOn = iso(monthEnd(y, m));
+      }
       const section = /^[A-Z]{1,10}$/.test(String(req.query.section || "")) ? String(req.query.section) : "KPI";
       const force = req.query.refresh === "1";
       const user = req.user.username || null;
@@ -212,11 +222,14 @@ function kpiRouter(connection) {
       if (!kpis.length) return res.json({ allowed: true, asOn, tiles: [] });
 
       const months = sixMonthEnds(asOn);
-      for (const d of months) await ensureMonth(d, force, user); // sequential: no parallel full scans
+      if (live) months[5] = asOn;                              // 5 month-ends + today
+      const stored = live ? months.slice(0, 5) : months;
+      for (const d of stored) await ensureMonth(d, force, user); // sequential: no parallel full scans
 
       const [snap] = await db.query(
         `SELECT DATE_FORMAT(AS_ON,'%Y-%m-%d') AS_ON, KPI_CODE, VAL, VAL2, DETAIL FROM kpi_snapshot WHERE AS_ON IN (?)`,
-        [months]);
+        [stored]);
+      if (live) (await computeMonth(asOn, true)).forEach((k) => snap.push({ AS_ON: asOn, KPI_CODE: k.code, VAL: k.val, VAL2: k.val2, DETAIL: k.detail }));
       const at = (code, d) => snap.find((s) => s.KPI_CODE === code && s.AS_ON === d) || {};
       const num = (x) => (x == null ? null : Number(x));
       const json = (x) => (x == null ? null : typeof x === "string" ? JSON.parse(x) : x);
@@ -247,8 +260,9 @@ function kpiRouter(connection) {
         };
       });
 
-      const [comp] = await db.query(`SELECT MAX(COMPUTED_ON) c FROM kpi_snapshot WHERE AS_ON = ?`, [asOn]);
-      res.json({ allowed: true, asOn, prevAsOn: months[4], months, computedOn: comp[0].c, tiles });
+      const [comp] = live ? [[{ c: new Date() }]]
+        : await db.query(`SELECT MAX(COMPUTED_ON) c FROM kpi_snapshot WHERE AS_ON = ?`, [asOn]);
+      res.json({ allowed: true, live, asOn, prevAsOn: months[4], months, computedOn: comp[0].c, tiles });
     } catch (err) {
       console.error("kpi-card:", err);
       res.status(500).json({ error: err.message });

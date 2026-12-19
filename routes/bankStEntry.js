@@ -5,7 +5,7 @@
 //   GET    /api/bank-st-entry/config
 //   GET    /api/bank-st-entry/ac-search?q=
 //   POST   /api/bank-st-entry/parse-pdf             (body = PDF bytes)               → statement rows
-//   POST   /api/bank-st-entry/check                 { bankCode, refs[] }     → posted refs + saved rules
+//   POST   /api/bank-st-entry/check                 { bankCode, refs[], lines[{ref,date}] } → posted refs + saved rules
 //   GET    /api/bank-st-entry/next-nos                                       → provisional numbers
 //   GET    /api/bank-st-entry/open-docs/:acCode?side=C|S                     → open invoices for settlement
 //
@@ -59,11 +59,18 @@
 //        A PDF that contains text is read here on the server, at once and without the AI. A photo, a scanned
 //        PDF, or a layout the server does not recognise goes to Gemini (GEMINI_API_KEY, as stlApi.js):
 //        GEMINI_MODEL first, then GEMINI_FALLBACK_MODEL if that is slow or busy. The file is not stored here.
+//
+// 18-Dec-2026 Statement as CSV or PDF (routes/rakStatement.js); parse-pdf accepts both.
+//   Already posted = same Txn ID / amount AND the same statement date (within CFG.SAME_LINE_DAYS): RAK's M… numbers
+//   seem to start again each day, so a 4.20 charge can meet an older one with the same Txn ID.
+//   The statement date of a posted line comes from bank_st_batch_dtl, else bank_st_entry_log (before batches).
+//   When neither has it, the line counts as posted, as before. check takes lines[] { ref, date };
+//   called with refs[] only, it works as before (no date check).
 
 const express = require("express");
 const crypto = require("crypto");
 const multer = require("multer");
-const { parseRakStatement } = require("./rakStatementPdf");
+const { parseRakStatement } = require("./rakStatement");      // CSV or PDF, decided by the file content
 
 // ── CHECK THESE AGAINST YOUR DATABASE ─────────────────────────────────────────
 const CFG = {
@@ -78,6 +85,7 @@ const CFG = {
   RECO_TABLE: "gl_bank_txn_link",                 // Bank Reconciliation matches (TRAN_TYPE, VCHR_NO)
   CUR_LOCAL: "01",                                // vouchers.CUR_CODE of a local-currency (AED) voucher
   PAID_TO_LEN: 120,                               // vouchers.PAID_TO / bank_st_batch_dtl.PAID_TO
+  SAME_LINE_DAYS: 3,                              // same Txn ID / amount within these days = the same bank line
   TRF_NO_LEN: 40,                                 // vouchers.BANK_TRF_NO / bank_st_batch_dtl.TRF_NO
 };
 // vouchers header: each value goes to the first of its candidate columns that exists in the table
@@ -334,6 +342,8 @@ const dtlToLine = (r) => ({
   fromRule: r.FROM_RULE || "", sel: r.SELECTED === "Y",
   tranType: r.TRAN_TYPE || null, vchrNo: r.VCHR_NO || null, postedSig: r.POSTED_SIG || null,
 });
+/** two statement dates of the same bank line (a few days apart is allowed: PDF and CSV may date a line differently) */
+const sameLineDate = (a, b) => Math.abs(Date.parse(a) - Date.parse(b)) <= CFG.SAME_LINE_DAYS * 86400000;
 /** line will be posted on Approve */
 const isPosting = (l) =>
   l.sel && POSTABLE.includes(l.type) && !!l.accCode && lineAmt(l) > 0 &&
@@ -386,16 +396,16 @@ module.exports = function (connection) {
     res.status(e.status || 500).send(e.status ? e.message : e.sqlMessage || e.message);
   };
 
-  // PDF bytes in the body (Content-Type: application/pdf) — not JSON, so the global
+  // Statement file (CSV or PDF) as raw bytes in the body — not JSON, so the global
   // express.json() size limit does not apply.
   router.post("/bank-st-entry/parse-pdf",
-    express.raw({ type: "application/pdf", limit: "25mb" }),
+    express.raw({ type: ["application/pdf", "text/csv", "application/vnd.ms-excel", "application/octet-stream"], limit: "25mb" }),
     async (req, res) => {
-      if (!Buffer.isBuffer(req.body) || !req.body.length) return res.status(400).send("No PDF received");
+      if (!Buffer.isBuffer(req.body) || !req.body.length) return res.status(400).send("No statement file received");
       try {
         res.json(await parseRakStatement(req.body));
       } catch (e) {
-        res.status(422).send(`Could not read the PDF: ${e.message}`);
+        res.status(422).send(`Could not read the statement: ${e.message}`);
       }
     });
 
@@ -455,16 +465,14 @@ module.exports = function (connection) {
   });
 
   router.post("/bank-st-entry/check", async (req, res) => {
-    const { bankCode, refs = [] } = req.body || {};
+    const { bankCode, refs = [], lines } = req.body || {};
     if (!bankCode) return res.status(400).send("bankCode required");
     try {
-      let posted = [];
-      if (refs.length) {
-        const [r] = await pool().query(
-          `SELECT REF_NO, TRAN_TYPE, VCHR_NO, DATE_FORMAT(MIN(DATTE),'%Y-%m-%d') AS VCHR_DATE FROM tran_acc
-            WHERE ACC_CODE = ? AND REF_NO IN (?)
-            GROUP BY REF_NO, TRAN_TYPE, VCHR_NO`, [bankCode, refs]);
-        posted = r;
+      const ask = Array.isArray(lines) && lines.length ? lines : refs.map(ref => ({ ref }));
+      const posted = [];
+      for (const p of await postedRefs(pool(), bankCode, ask.map(l => l.ref))) {
+        if (ask.some(l => l.ref === p.REF_NO && isSameLine(p, l.date)))
+          posted.push({ REF_NO: p.REF_NO, TRAN_TYPE: p.TRAN_TYPE, VCHR_NO: p.VCHR_NO, VCHR_DATE: p.D, TXN_DATES: p.txnDates });
       }
       const [rules] = await pool().query(
         `SELECT KEY_TYPE, RULE_KEY, NEED_WORD, ENTRY_TYPE, ACC_CODE, ACC_HEAD, VAT_SPLIT
@@ -609,16 +617,49 @@ module.exports = function (connection) {
     return out;
   }
 
-  /** lines already posted OUTSIDE this batch (tran_acc REF_NO on the bank a/c), ref → "PV 0000004121 · 2026-05-25" */
-  async function postedElsewhere(conn, bankCode, refs, ownKeys) {
-    const out = new Map();
-    if (!refs.length) return out;
+  /** vouchers on the bank a/c carrying these refs, each with the statement date(s) it was posted from */
+  async function postedRefs(conn, bankCode, refsIn) {
+    const refs = [...new Set(refsIn.filter(Boolean))];
+    if (!refs.length) return [];
     const [rows] = await conn.query(
       `SELECT REF_NO, TRAN_TYPE, VCHR_NO, DATE_FORMAT(MIN(DATTE),'%Y-%m-%d') AS D FROM tran_acc
         WHERE ACC_CODE = ? AND REF_NO IN (?) GROUP BY REF_NO, TRAN_TYPE, VCHR_NO`, [bankCode, refs]);
+    if (!rows.length) return [];
+    const hit = [...new Set(rows.map(r => r.REF_NO))];
+    const dates = new Map();
+    const add = (list) => list.forEach(r => {
+      const k = `${r.REF_NO}|${keyOf(r.TRAN_TYPE, r.VCHR_NO)}`;
+      if (!dates.has(k)) dates.set(k, new Set());
+      dates.get(k).add(r.TD);
+    });
+    const [dtl] = await conn.query(
+      `SELECT d.REF_NO, d.TRAN_TYPE, d.VCHR_NO, DATE_FORMAT(d.TXN_DATE,'%Y-%m-%d') AS TD
+         FROM bank_st_batch_dtl d JOIN bank_st_batch h ON h.BATCH_NO = d.BATCH_NO
+        WHERE h.BANK_CODE = ? AND d.REF_NO IN (?) AND d.VCHR_NO IS NOT NULL AND d.TXN_DATE IS NOT NULL`, [bankCode, hit]);
+    add(dtl);
+    try {
+      const [log] = await conn.query(
+        `SELECT REF_NO, TRAN_TYPE, VCHR_NO, DATE_FORMAT(TXN_DATE,'%Y-%m-%d') AS TD FROM bank_st_entry_log
+          WHERE BANK_CODE = ? AND REF_NO IN (?) AND TXN_DATE IS NOT NULL`, [bankCode, hit]);
+      add(log);
+    } catch (e) {
+      if (e.code !== "ER_NO_SUCH_TABLE") throw e;
+    }
+    return rows.map(r => ({ ...r, txnDates: [...(dates.get(`${r.REF_NO}|${keyOf(r.TRAN_TYPE, r.VCHR_NO)}`) || [])] }));
+  }
+  /** posted voucher p is for the statement line of this date; a date not known on either side counts as the same line */
+  const isSameLine = (p, date) => !isoDate(date) || !p.txnDates.length || p.txnDates.some(d => sameLineDate(d, date));
+
+  /** lines already posted OUTSIDE this batch, lineNo → { ref, text: "PV 0000004121", date } */
+  async function postedElsewhere(conn, bankCode, lines, ownKeys) {
+    const out = new Map();
     const label = Object.fromEntries(Object.entries(CFG.TT).map(([k, v]) => [v, k]));
-    rows.filter(r => !ownKeys.has(keyOf(r.TRAN_TYPE, r.VCHR_NO))).forEach(r =>
-      out.set(r.REF_NO, { text: `${label[r.TRAN_TYPE] || r.TRAN_TYPE} ${r.VCHR_NO}`, tranType: r.TRAN_TYPE, vchrNo: r.VCHR_NO, date: r.D }));
+    const posted = (await postedRefs(conn, bankCode, lines.map(l => l.ref)))
+      .filter(r => !ownKeys.has(keyOf(r.TRAN_TYPE, r.VCHR_NO)));
+    for (const l of lines) {
+      const r = posted.find(p => p.REF_NO === l.ref && isSameLine(p, l.txnDate));
+      if (r) out.set(l.lineNo, { ref: l.ref, text: `${label[r.TRAN_TYPE] || r.TRAN_TYPE} ${r.VCHR_NO}`, tranType: r.TRAN_TYPE, vchrNo: r.VCHR_NO, date: r.D });
+    }
     return out;
   }
 
@@ -631,7 +672,7 @@ module.exports = function (connection) {
     const [locked, dates, elsewhere, acc] = await Promise.all([
       lockedVouchers(conn, [...ownKeys]),
       voucherDates(conn, [...ownKeys]),
-      postedElsewhere(conn, hdr.BANK_CODE, lines.map(l => l.ref).filter(Boolean), ownKeys),
+      postedElsewhere(conn, hdr.BANK_CODE, lines, ownKeys),
       conn.query("SELECT AC_HEAD FROM ac_list WHERE AC_CODE = ?", [hdr.BANK_CODE]),
     ]);
     hdr.BANK_HEAD = acc[0][0]?.AC_HEAD || "";
@@ -641,7 +682,7 @@ module.exports = function (connection) {
       hdr,
       lines: lines.map(({ postedSig, ...l }) => {
         const k = l.vchrNo ? keyOf(l.tranType, l.vchrNo) : null;
-        const ext = !l.vchrNo ? elsewhere.get(l.ref) : null;
+        const ext = !l.vchrNo ? elsewhere.get(l.lineNo) : null;
         return {
           ...l,
           postedDate: k ? dates.get(k) || null : null,
@@ -806,11 +847,11 @@ module.exports = function (connection) {
       if (!plan.vouchers.length && !plan.removed.length) throw httpErr(400, "Nothing to post — tick the lines and select their accounts");
 
       // posted by another batch / screen meanwhile?
-      const newRefs = plan.vouchers.filter(v => v.state !== "same").flatMap(v => v.lines.map(l => l.ref));
+      const newLines = plan.vouchers.filter(v => v.state !== "same").flatMap(v => v.lines);
       const ownKeys = new Set(plan.old.keys());
-      const dup = await postedElsewhere(conn, bankCode, newRefs, ownKeys);
+      const dup = await postedElsewhere(conn, bankCode, newLines, ownKeys);
       if (dup.size)
-        throw httpErr(409, `Already posted: ${[...dup].slice(0, 5).map(([ref, x]) => `${ref} (${x.text})`).join(", ")}`);
+        throw httpErr(409, `Already posted: ${[...dup.values()].slice(0, 5).map(x => `${x.ref} (${x.text})`).join(", ")}`);
 
       await postVouchers(conn, { bankCode, user, plan, msr: per.MSR });
     }

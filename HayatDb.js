@@ -61,7 +61,7 @@ app.use(function (req, res, next) {
 // Create app server
 
 //var server = app.listen(3001, '0.0.0.0', function () {
-  var server = app.listen(process.env.PORT || 3001, '0.0.0.0', function () {
+var server = app.listen(process.env.PORT || 3001, '0.0.0.0', function () {
   var host = server.address().address;
   var port = server.address().port;
 
@@ -6234,22 +6234,26 @@ app.get("/api/stkval/:reptp", async function (req, res) {
   try {
     // Step 1: Get items with stock
     const stockSql = `
-      SELECT 
-        a.LOC_CODE,
-        a.ITEM_CODE,
-        a.ITEM_NAME1,
-        a.ITEM_UNIT,
-        a.CAT_CODE,
-        IFNULL(SUM(s.qty), 0) AS CL_STOCK
-      FROM item_mst AS a
-      LEFT JOIN stock_trans AS s ON a.item_code = s.item_code
-      WHERE (? IS NULL OR a.CAT_CODE = ?)    -- ✅ optional cat_code filter
-      GROUP BY a.LOC_CODE, a.ITEM_CODE, a.ITEM_NAME1, a.ITEM_UNIT, a.CAT_CODE
-      HAVING CL_STOCK <> 0
-      ORDER BY a.ITEM_NAME1
-    `;
+  SELECT 
+    a.LOC_CODE,
+    a.ITEM_CODE,
+    a.ITEM_NAME1,
+    a.ITEM_UNIT,
+    a.CAT_CODE,
+    IFNULL(a.OP_STOCK, 0) + IFNULL(SUM(s.qty), 0) AS CL_STOCK
+  FROM item_mst AS a
+  LEFT JOIN stock_trans AS s
+         ON s.item_code = a.item_code
+        AND s.TRAN_DATE < DATE_ADD(?, INTERVAL 1 DAY)   -- change TRAN_DATE to your view's date column
+  WHERE (? IS NULL OR a.CAT_CODE = ?)
+  GROUP BY a.LOC_CODE, a.ITEM_CODE, a.ITEM_NAME1, a.ITEM_UNIT, a.CAT_CODE, a.OP_STOCK
+  HAVING CL_STOCK <> 0
+  ORDER BY a.ITEM_NAME1
+`;
 
-    const [stockResults] = await connection.promise().query(stockSql, [catCode, catCode]);
+    const [stockResults] = await connection.promise().query(stockSql, [endDt, catCode, catCode]);
+
+
     if (!stockResults.length) return res.json([]);
     if (repType === "STKVAL") {
       // Step 2: Call avgcost only for filtered items that have stock
@@ -7389,7 +7393,7 @@ app.use(pvXlRoutes);              // routes already include /api/
 app.use('/api', pvBuildRoute);    // exposes POST /api/build-pv-excel
 //
 const bnkRecoRoutes = require('./bankRecoRoutes');
-app.use(bnkRecoRoutes);
+app.use("/api/", bnkRecoRoutes);
 
 //
 //const payChqApi = require("./routes/pay_chq_batch_api");
@@ -8088,3 +8092,14 @@ app.use("/api", ngpRetApi(connection));
 app.use("/api", authMiddleware, require("./routes/pvMiniLedger")(connection));
 //
 app.use("/api", require("./routes/phoneApprovalApi")(connection));
+//
+app.use("/api", authMiddleware, require("./routes/stockValuationRoutes")(connection));
+//
+app.use("/api", authMiddleware, require("./routes/panelProdRoutes")(connection));
+//
+app.use("/api", authMiddleware, require("./routes/serviceRoutes")(connection));
+//
+app.use("/api", authMiddleware, require("./routes/askRoutes")(connection));
+//
+app.use("/api", authMiddleware, require("./routes/compDocsRoutes")(connection));
+//
