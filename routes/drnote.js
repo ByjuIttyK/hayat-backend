@@ -17,7 +17,7 @@ const express = require("express");
 // CONFIG — confirm against the Oracle system before going live
 // ---------------------------------------------------------------------------
 const TRAN_TYPE = "11";                 // tran_acc.TRAN_TYPE for debit notes
-const VAT_AC = "142-004-0-001";         // GL account the VAT part is posted to
+const VAT_AC = "300-001-0-001";         // GL account the VAT part is posted to
 const DIV_CODE = "01";
 const DOC_PREFIX = "DR";
 const DOC_WIDTH = 8;                    // DR + 8 digits = 10 chars (VCHR_NO is varchar(10))

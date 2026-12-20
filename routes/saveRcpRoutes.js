@@ -3,7 +3,8 @@
  * Screen: RvEntBank.tsx (hook useRvEntBankSave.tsx)
  *
  * One transaction writes the whole voucher:
- *   vouchers     — header (CUR_CODE / CONV_RATE / AMOUNT_FRGN / AMOUNT)
+ *   vouchers     — header (CUR_CODE / CONV_RATE / AMOUNT_FRGN / AMOUNT,
+ *                  BANK_TRF_NO / BANK_TRF_DATE of a bank transfer receipt)
  *   pdc_rcd      — post-dated cheques   (ChqDt >  VchrDt)   + AMOUNT_FC
  *   current_chq  — current-dated cheques (ChqDt <= VchrDt)  + AMOUNT_FC
  *   tran_acc     — G/L lines                                 + AMOUNT_FC
@@ -134,6 +135,16 @@ module.exports = function (connection, { allocateVchrNo } = {}) {
                  NARRATION1=?, PAID_TO=?, AMOUNT_FRGN=?, AMOUNT=?
            WHERE TRAN_TYPE=? AND VCHR_NO=?`,
           [...hdrParams.slice(2), tt, vchrNo]);
+      }
+
+      // ── Transfer Ref No / Date ──
+      // Only when the caller sends them: another screen, or a browser still on
+      // the old page, must not blank a reference that is already stored.
+      if ('BankTrfNo' in vchrData) {
+        const trfNo = String(vchrData.BankTrfNo ?? '').trim().slice(0, 40) || null;
+        await q(conn,
+          'UPDATE vouchers SET BANK_TRF_NO=?, BANK_TRF_DATE=? WHERE TRAN_TYPE=? AND VCHR_NO=?',
+          [trfNo, trfNo ? (vchrData.BankTrfDate || null) : null, tt, vchrNo]);
       }
 
       // ── Clear the old child rows (header is now owned/locked by us) ──
