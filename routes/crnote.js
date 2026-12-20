@@ -17,8 +17,8 @@ const express = require("express");
 // ---------------------------------------------------------------------------
 // CONFIG — please confirm these three values against the Oracle system
 // ---------------------------------------------------------------------------
-const TRAN_TYPE = "09";                 // tran_acc.TRAN_TYPE used for credit notes
-const VAT_AC = "142-004-0-001";         // GL account the VAT part is posted to
+const TRAN_TYPE = "10";                 // tran_acc.TRAN_TYPE used for credit notes
+const VAT_AC = "300-001-0-001";         // GL account the VAT part is posted to
 const DIV_CODE = "01";                  // division code written to tran_acc / adj_dtl
 const DOC_PREFIX = "CR";                // voucher number prefix
 const DOC_WIDTH = 8;                    // digits after the prefix -> CR00000011
