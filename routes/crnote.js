@@ -107,13 +107,14 @@ module.exports = function (connection) {
 
       // Invoices this credit note has already been set against
       const [settled] = await db.query(
-        `SELECT SOURCE_TYPE AS DOC_TYPE,
-                SOURCE_DOC  AS DOC_NO,
-                DATE_FORMAT(SOURCE_DATE, '%d/%m/%Y') AS DOC_DATE,
+        `SELECT STLD_TYPE AS DOC_TYPE,
+                STLD_DOC  AS DOC_NO,
+                DATE_FORMAT(STLD_DATE, '%d/%m/%Y') AS DOC_DATE,
                 ACC_CODE    AS CUST_CODE,
                 STLD_AMT    AS AMOUNT
            FROM adj_dtl
-          WHERE STLD_DOC = ? AND STLD_TYPE = ?`,
+          WHERE SOURCE_DOC = ? AND SOURCE_TYPE = ?
+            AND STLD_DOC IS NOT NULL`,
         [vchrNo, TRAN_TYPE]
       );
 
@@ -209,7 +210,7 @@ module.exports = function (connection) {
       );
 
       // ----- settlements ----------------------------------------------------
-      await conn.query(`DELETE FROM adj_dtl WHERE STLD_DOC = ? AND STLD_TYPE = ?`, [
+      await conn.query(`DELETE FROM adj_dtl WHERE SOURCE_DOC = ? AND SOURCE_TYPE = ?`, [
         vchrNo,
         TRAN_TYPE,
       ]);
@@ -217,15 +218,15 @@ module.exports = function (connection) {
       const stlRows = (settlements || [])
         .filter((r) => r.DOC_NO && Number(r.AMOUNT) > 0)
         .map((r) => [
-          r.DOC_NO,
-          r.DOC_TYPE || null,
-          r.DOC_DATE || null,          // yyyy-MM-dd
-          hdr.CUST_CODE,
-          vchrNo,
+          vchrNo,                      // SOURCE = this credit note
           TRAN_TYPE,
-          Number(r.AMOUNT),
-          "C",
           hdr.VCHR_DATE,
+          hdr.CUST_CODE,
+          r.DOC_NO,                    // STLD = the invoice settled
+          r.DOC_TYPE || null,
+          Number(r.AMOUNT),
+          "D",
+          r.DOC_DATE || null,          // invoice date, yyyy-MM-dd
           DIV_CODE,
           mainSrNo || null,
         ]);
