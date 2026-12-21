@@ -8109,3 +8109,5 @@ app.use("/api", authMiddleware, require("./routes/vehMstRoutes")(connection));
 //
 app.use("/api", authMiddleware, require("./routes/purReqRoutes")(connection));
 //
+app.use("/api", authMiddleware, require("./routes/companySettingsRoutes")(connection));
+//

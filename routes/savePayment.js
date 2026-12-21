@@ -63,6 +63,12 @@ module.exports = function (connection) {
     const t = String(v ?? "").trim().substring(0, 30);
     return t || null;
   };
+  // 21-Dec-2026 Transfer / Card Ref No (vouchers.BANK_TRF_NO, 40 wide) and its date (yyyy-mm-dd)
+  const cut40 = (v) => {
+    const t = String(v ?? "").trim().substring(0, 40);
+    return t || null;
+  };
+  const isoOrNull = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v ?? "").trim()) ? String(v).trim() : null);
 
   /* ---- GET /api/lpo-settlements/:tranType/:vchrNo -------------------------
    * The LPO panel's rows on EDIT. Ordered by MAIN_SR_NO so they come back in
@@ -313,8 +319,8 @@ module.exports = function (connection) {
          (TRAN_TYPE, VCHR_NO, DATTE, CUST_CODE, ACC_CODE,
           ACC_CODE2, AMOUNT2,
           CUR_CODE, CONV_RATE, NARRATION1, PAID_TO, BANK_NAME, NARRATION2,
-          AMOUNT_FRGN, AMOUNT, VCHR_TYPE)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          AMOUNT_FRGN, AMOUNT, VCHR_TYPE, BANK_TRF_NO, BANK_TRF_DATE)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         vchrData.TranType,
         vchrNo,
@@ -332,6 +338,9 @@ module.exports = function (connection) {
         vchrData.FrgnAmt,
         vchrData.Amount,
         vchrData.VchrType,
+        // Transfer / Card Ref No and Date (21-Dec-2026); the date is kept only with a number
+        cut40(vchrData.BankTrfNo),
+        cut40(vchrData.BankTrfNo) ? isoOrNull(vchrData.BankTrfDate) : null,
       ]
     );
 

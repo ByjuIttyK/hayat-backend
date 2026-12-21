@@ -16,15 +16,17 @@
 //
 // Approval (rights from Access Rights → Approvals, approvalRightsApi.js):
 //   PR1  check by the Purchase Manager, every requisition
-//   PR2  final approval by the General Manager, only when the estimated total is over PR_LIMIT
+//   PR2  final approval by the General Manager, only when the estimated total is over the limit
+//        (Company Settings › Purchase › PR_APPROVAL_LIMIT; 5,000 if the setting is missing)
 //   admin can do either step.
 //
 // HayatDb.js:
 //   app.use("/api", authMiddleware, require("./routes/purReqRoutes")(connection));
 const express = require("express");
 const { canApprove, userOf } = require("./approvalRightsApi");
+const { getSetting } = require("./companySettingsRoutes");
 
-const PR_LIMIT = 5000;                     // AED; above this the General Manager approves too
+const PR_LIMIT = 5000;                     // AED; used only when the setting PR_APPROVAL_LIMIT is missing
 const LOC = "01";                          // stock is kept in location 01 only
 
 class UserError extends Error { constructor(m, code = 400) { super(m); this.status = code; } }
@@ -54,7 +56,8 @@ module.exports = function (connection) {
     try { await c.beginTransaction(); const r = await fn(c); await c.commit(); return r; }
     catch (e) { await c.rollback().catch(() => {}); throw e; } finally { c.release(); }
   };
-  const rights = async (req) => ({ user: userOf(req), limit: PR_LIMIT, canCheck: await canApprove(db, req, "PR1"), canFinal: await canApprove(db, req, "PR2") });
+  const prLimit = async () => { const n = Number(await getSetting(db, "PR_APPROVAL_LIMIT", PR_LIMIT)); return Number.isFinite(n) && n >= 0 ? n : PR_LIMIT; };
+  const rights = async (req) => ({ user: userOf(req), limit: await prLimit(), canCheck: await canApprove(db, req, "PR1"), canFinal: await canApprove(db, req, "PR2") });
   const log = (c, no, action, user, remarks) => c.query("INSERT INTO pr_log (PR_NO, ACTION, USER_NAME, REMARKS) VALUES (?, ?, ?, ?)", [no, action, user, remarks || null]);
 
   // stock in location 01, quantity still to come on open LPOs of the last 12 months, default supplier
@@ -235,7 +238,7 @@ module.exports = function (connection) {
       }
       if (b.action === "revoke") {
         if (!["C", "A"].includes(h.STATUS)) throw new UserError("This requisition is not checked or approved.", 409);
-        const need = h.STATUS === "A" && Number(h.EST_AMOUNT) > PR_LIMIT ? r.canFinal : r.canCheck;
+        const need = h.STATUS === "A" && Number(h.EST_AMOUNT) > r.limit ? r.canFinal : r.canCheck;
         if (!need) throw new UserError("You don't have the right to revoke this approval (Access Rights › Approvals).", 403);
         await c.query("UPDATE pr_hdr SET STATUS = 'S', CHECKED_BY = NULL, CHECKED_ON = NULL, APPROVED_BY = NULL, APPROVED_ON = NULL, REV = REV + 1 WHERE PR_NO = ?", [no]);
         await log(c, no, "Approval revoked", user, remarks);
@@ -260,7 +263,7 @@ module.exports = function (connection) {
       }
       if (b.action !== "approve") throw new UserError("Unknown action");
       if (step === "check") {
-        const next = Number(h.EST_AMOUNT) > PR_LIMIT ? "C" : "A";
+        const next = Number(h.EST_AMOUNT) > r.limit ? "C" : "A";
         await c.query(`UPDATE pr_hdr SET STATUS = ?, CHECKED_BY = ?, CHECKED_ON = NOW()${next === "A" ? ", APPROVED_BY = ?, APPROVED_ON = NOW()" : ""}, REV = REV + 1 WHERE PR_NO = ?`,
           next === "A" ? [next, user, user, no] : [next, user, no]);
         await log(c, no, next === "A" ? "Approved" : "Checked", user, remarks);

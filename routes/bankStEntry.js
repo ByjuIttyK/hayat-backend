@@ -7,7 +7,8 @@
 //   POST   /api/bank-st-entry/parse-pdf             (body = PDF bytes)               → statement rows
 //   POST   /api/bank-st-entry/check                 { bankCode, refs[], lines[{ref,date}] } → posted refs + saved rules
 //   GET    /api/bank-st-entry/next-nos                                       → provisional numbers
-//   GET    /api/bank-st-entry/open-docs/:acCode?side=C|S                     → open invoices for settlement
+//   GET    /api/bank-st-entry/open-docs/:acCode?side=C|S                     → open invoices for settlement (+ due date)
+//   GET    /api/bank-st-entry/overlap?bankCode=&from=&to=                    → saved batches covering that period
 //
 // 08-Dec-2026 — one statement upload = one BATCH (bank_st_batch + bank_st_batch_dtl), see bankStBatch.sql
 //   GET    /api/bank-st-entry/list?from=&to=        list screen (BankStList) — one row per upload
@@ -498,22 +499,56 @@ module.exports = function (connection) {
   });
 
   // Open documents of a party: customer = Dr lines, supplier = Cr lines, less what adj_dtl has settled.
+  // 21-Dec-2026 Due date (customer side): fabrication invoice INV_DATE + CR_DAYS (fab_inv_hdr), matched on
+  //   the invoice no. AND the customer, so another document with the same number cannot match.
+  //   DUE_DT is null when the document is not a fabrication invoice or its CR_DAYS is empty.
   router.get("/bank-st-entry/open-docs/:acCode", async (req, res) => {
     const acCode = req.params.acCode;
-    const dbcr = req.query.side === "S" ? "C" : "D";
+    const cust = req.query.side !== "S";
+    const dbcr = cust ? "D" : "C";
     try {
       const [rows] = await pool().query(
         `SELECT t.TRAN_TYPE, t.VCHR_NO, DATE_FORMAT(t.DATTE,'%Y-%m-%d') AS DT, t.NARRATION1, t.AMOUNT,
+                ${cust ? "f.CR_DAYS, DATE_FORMAT(DATE_ADD(f.INV_DATE, INTERVAL f.CR_DAYS DAY),'%Y-%m-%d')"
+                       : "NULL AS CR_DAYS, NULL"} AS DUE_DT,
                 t.AMOUNT - IFNULL((SELECT SUM(a.STLD_AMT) FROM adj_dtl a
                                     WHERE a.ACC_CODE = t.ACC_CODE AND a.STLD_DOC = t.VCHR_NO
                                       AND a.STLD_TYPE = t.TRAN_TYPE), 0) AS BAL
            FROM tran_acc t
+           ${cust ? "LEFT JOIN fab_inv_hdr f ON f.INV_NO = t.VCHR_NO AND f.CUST_CODE = t.ACC_CODE AND f.CR_DAYS IS NOT NULL" : ""}
           WHERE t.ACC_CODE = ? AND t.DB_CR = ?
          HAVING BAL > 0.005
           ORDER BY t.DATTE, t.VCHR_NO
           LIMIT 500`, [acCode, dbcr]);
-      res.json(rows.map(r => ({ ...r, AMOUNT: Number(r.AMOUNT), BAL: r2(r.BAL) })));
+      res.json(rows.map(r => ({
+        ...r, AMOUNT: Number(r.AMOUNT), BAL: r2(r.BAL),
+        CR_DAYS: r.CR_DAYS === null || r.CR_DAYS === undefined ? null : Number(r.CR_DAYS), DUE_DT: r.DUE_DT || null,
+      })));
     } catch (e) { res.status(500).send(e.message); }
+  });
+
+  // 21-Dec-2026 Statement already uploaded? Saved batches of the same bank whose period overlaps from–to.
+  //   GET /api/bank-st-entry/overlap?bankCode=&from=&to=   → [{ BATCH_NO, ST_FROM, ST_TO, …, SAME }]
+  //   SAME = 'Y' when the period is exactly the same. A batch with no period counts by its batch date.
+  router.get("/bank-st-entry/overlap", async (req, res) => {
+    const bankCode = cut(String(req.query.bankCode || "").trim(), 20);
+    const from = isoDate(req.query.from);
+    const to = isoDate(req.query.to) || from;
+    if (!bankCode || !from) return res.status(400).send("bankCode and from are required");
+    try {
+      const [rows] = await pool().query(
+        `SELECT h.BATCH_NO, DATE_FORMAT(h.ST_FROM,'%Y-%m-%d') AS ST_FROM, DATE_FORMAT(h.ST_TO,'%Y-%m-%d') AS ST_TO,
+                h.FILE_NAME, h.STATUS, h.LINE_COUNT, h.POSTED_COUNT, h.CREATED_BY,
+                DATE_FORMAT(h.CREATED_ON,'%d/%m/%Y') AS CREATED_ON,
+                CASE WHEN h.ST_FROM = ? AND h.ST_TO = ? THEN 'Y' ELSE 'N' END AS SAME
+           FROM bank_st_batch h
+          WHERE h.BANK_CODE = ?
+            AND COALESCE(h.ST_FROM, h.BATCH_DATE) <= ?
+            AND COALESCE(h.ST_TO, h.BATCH_DATE) >= ?
+          ORDER BY h.ST_FROM, h.BATCH_NO
+          LIMIT 20`, [from, to, bankCode, to, from]);
+      res.json(rows.map(r => ({ ...r, LINE_COUNT: Number(r.LINE_COUNT), POSTED_COUNT: Number(r.POSTED_COUNT) })));
+    } catch (e) { fail(res, e); }
   });
 
   // ══ Batches ════════════════════════════════════════════════════════════════
