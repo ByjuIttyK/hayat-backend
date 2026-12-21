@@ -22,6 +22,8 @@ const authMiddleware = require("../middleware/authMiddleware");
 const MODULES = [
   { code: "PRETNS", name: "Purchase Return [Non-Stock]", note: "Approving posts the A/c entry" },
   { code: "NGPRET", name: "Purchase Return [Non-Goods]" },
+  { code: "PR1", name: "Purchase Requisition — check", note: "Purchase Manager: checks every requisition" },
+  { code: "PR2", name: "Purchase Requisition — final approval", note: "General Manager: requisitions over AED 5,000" },
 ];
 
 const s = (v) => String(v ?? "").trim();

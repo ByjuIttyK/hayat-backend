@@ -8105,3 +8105,7 @@ app.use("/api", authMiddleware, require("./routes/compDocsRoutes")(connection));
 //
 app.use("/api", require("./routes/chqTrackApi")(connection));
 //
+app.use("/api", authMiddleware, require("./routes/vehMstRoutes")(connection));
+//
+app.use("/api", authMiddleware, require("./routes/purReqRoutes")(connection));
+//
