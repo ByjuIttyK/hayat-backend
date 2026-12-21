@@ -8111,3 +8111,5 @@ app.use("/api", authMiddleware, require("./routes/purReqRoutes")(connection));
 //
 app.use("/api", authMiddleware, require("./routes/companySettingsRoutes")(connection));
 //
+app.use("/api", require("./routes/retentionRoutes")(connection));
+//
