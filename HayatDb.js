@@ -8119,3 +8119,4 @@ app.use("/api", require("./routes/chqReturnRoutes")(connection));
 //
 app.use("/api", require("./routes/copperRateRoutes")(connection));
 //
+app.use("/api", require("./routes/yearEndRoutes")(connection));
