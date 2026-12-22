@@ -1,11 +1,24 @@
 // routes/vatPurchaseReport.js
 // UAE VAT - Input Tax (Purchase) Report
 // Union of stock purchases (purchase_hdr / purchase_items)
-// and non-stock purchases (purchase_hdr_ns / purchase_items_ns)
+// and non-stock purchases (purchase_hdr_ns / purchase_items_ns),
+// plus non-goods purchases (ngp_net / ngp_items) from ngpVatRows.js.
+// A non-goods voucher with 5% and 0% lines gives two rows, one per rate.
 //
 // GET /api/vat-purchase-report?fromDate=2026-01-01&toDate=2026-03-31[&order=pjv|date]
 
 const express = require("express");
+const { fetchNgpRows } = require("./ngpVatRows");
+
+const cmpText = (a, b) => {
+  const x = String(a ?? "").trim(), y = String(b ?? "").trim();
+  return x < y ? -1 : x > y ? 1 : 0;
+};
+const dateKey = (v) => (v instanceof Date ? v.getTime() : String(v ?? ""));
+const cmpDate = (a, b) => {
+  const x = dateKey(a), y = dateKey(b);
+  return x < y ? -1 : x > y ? 1 : 0;
+};
 
 module.exports = function (connection) {
   const router = express.Router();
@@ -130,10 +143,16 @@ ORDER BY ${orderBy}`;
         buildSql(orderBy),
         [fromDate, toDate, fromDate, toDate],
         (qErr, rows) => {
-          conn.release();
-
           if (qErr) {
+            conn.release();
             console.error("vat-purchase-report: query error", qErr);
+            return res.status(500).json({ error: "Failed to build VAT report" });
+          }
+
+          fetchNgpRows(conn, fromDate, toDate, (nErr, ngpRows) => {
+          conn.release();
+          if (nErr) {
+            console.error("vat-purchase-report: non-goods query error", nErr);
             return res.status(500).json({ error: "Failed to build VAT report" });
           }
 
@@ -156,6 +175,15 @@ ORDER BY ${orderBy}`;
               MISMATCH: hdrNet !== 0 && Math.abs(netAmt - hdrNet) > 0.02,
             };
           });
+
+          // Non-goods rows arrive finished; put them in the chosen order
+          data.push(...ngpRows);
+          data.sort((a, b) =>
+            order === "date"
+              ? cmpDate(a.PJV_DATE, b.PJV_DATE) || cmpText(a.PJV_NO, b.PJV_NO)
+              : cmpText(a.PJV_NO, b.PJV_NO) || cmpDate(a.PJV_DATE, b.PJV_DATE)
+          );
+          const vchrKey = (r) => `${r.SRC}|${r.PJV_NO}`;
 
           const totals = data.reduce(
             (t, r) => {
@@ -192,13 +220,15 @@ ORDER BY ${orderBy}`;
             fromDate,
             toDate,
             rowCount: data.length,
+            voucherCount: new Set(data.map(vchrKey)).size,
             rows: data,
             summary: {
               totals,
               byRate,
-              mismatchCount: data.filter((r) => r.MISMATCH).length,
+              mismatchCount: new Set(data.filter((r) => r.MISMATCH).map(vchrKey)).size,
             },
           });
+          }); // fetchNgpRows
         }
       );
     });

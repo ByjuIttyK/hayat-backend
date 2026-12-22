@@ -24,6 +24,10 @@
 //   Dr  142-004-0-001  Input VAT     VAT amount   (includes VAT on courier)
 //   Dr  601-002-0-001  Courier       Courier charges (only when entered)
 //   Cr  502-001-0-002  Discount      Discount amount
+// Line-wise VAT (vouchers after NG00008778, 22-Dec-2026): the screen sends
+//   LineVat = 'Y' and a VAT % on each line. ngp_items stores VAT_PERC / VAT_AMT
+//   (0 is a real rate and is kept as 0), ngp_net stores LINE_VAT = 'Y' and
+//   VAT_PERC NULL, since there is no single rate. The G/L posting is unchanged.
 //   NARRATION1 on every line = "Inv.No <no> Dt <dd/mm/yyyy>"
 
 const express = require("express");
@@ -105,7 +109,17 @@ module.exports = function (connection) {
       const courierAcc = String(netData.CourierAcc || NGP_GL.COURIER_ACC).trim();
       if (courier < 0) return res.status(400).json({ message: "Courier charges cannot be negative" });
       const taxable = r2(gross - disc + courier);
-      const vatPerc = r2(ngpNum(netData.VatPerc));
+      // Line-VAT vouchers have no single header rate → NULL
+      const lineVat = String(netData.LineVat ?? "").toUpperCase() === "Y";
+      const vatPerc = lineVat ? null : r2(ngpNum(netData.VatPerc));
+      if (lineVat) {
+        const bad = itemsData.find((r) => {
+          const s = String(r.VAT_PERC ?? "").trim();
+          const p = Number(s);
+          return String(r.ACC_CODE ?? "").trim() && (s === "" || !Number.isFinite(p) || p < 0 || p > 100);
+        });
+        if (bad) return res.status(400).json({ message: `VAT % on line Sr ${bad.SR_NO} must be between 0 and 100` });
+      }
       const net = r2(taxable + vat);
       if (Math.abs(net - ngpNum(netData.AMOUNT)) > 0.01) {
         console.warn(`NGP ${givenNo}: screen net ${netData.AMOUNT} ≠ computed net ${net}; using computed`);
@@ -175,8 +189,8 @@ module.exports = function (connection) {
           // so the VAT 201 return and Purchase Register can read them directly.
           const insertPart = `
             INSERT INTO ngp_net (PRCH_NO, PRCH_DATE, SUP_CODE, INV_NO, INV_DATE, NARRATION, DISCOUNT, COURIER_CHG,
-                                 TAXABLE_AMT, VAT_PERC, VAT_AMOUNT, AMOUNT)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+                                 TAXABLE_AMT, VAT_PERC, VAT_AMOUNT, AMOUNT, LINE_VAT)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
           const upsertPart = `
             ON DUPLICATE KEY UPDATE
               PRCH_DATE = VALUES(PRCH_DATE),
@@ -189,12 +203,13 @@ module.exports = function (connection) {
               TAXABLE_AMT = VALUES(TAXABLE_AMT),
               VAT_PERC    = VALUES(VAT_PERC),
               VAT_AMOUNT  = VALUES(VAT_AMOUNT),
-              AMOUNT    = VALUES(AMOUNT)`;
+              AMOUNT    = VALUES(AMOUNT),
+              LINE_VAT  = VALUES(LINE_VAT)`;
           const netResult = await q(
             conn,
             mode === "ADD" ? insertPart : insertPart + upsertPart,
             [vchrNo, vchrDt, supCd, invNo, invDt, netData.Narration, disc, courier,
-              taxable, vatPerc, vat, net]
+              taxable, vatPerc, vat, net, lineVat ? "Y" : "N"]
           );
           console.log(`NGP_NET ${mode}:`, vchrNo, netResult.affectedRows);
 
@@ -204,16 +219,21 @@ module.exports = function (connection) {
           const values = itemsData.map((row) => [
             vchrNo, row.SR_NO, row.ACC_CODE,
             row.NARRATION, row.JOB_NO, row.AMOUNT,
+            // Line VAT: 0 must be stored as 0; NULL only on old-format vouchers
+            lineVat ? r2(ngpNum(row.VAT_PERC)) : null,
+            lineVat ? r2(r2(ngpNum(row.AMOUNT)) * ngpNum(row.VAT_PERC) / 100) : null,
           ]);
           const itemsResult = await q(
             conn,
-            `INSERT INTO ngp_items (PRCH_NO, SR_NO, ACC_CODE, NARRATION, JOB_NO, AMOUNT)
+            `INSERT INTO ngp_items (PRCH_NO, SR_NO, ACC_CODE, NARRATION, JOB_NO, AMOUNT, VAT_PERC, VAT_AMT)
              VALUES ?
              ON DUPLICATE KEY UPDATE
                ACC_CODE  = COALESCE(VALUES(ACC_CODE), ACC_CODE),
                NARRATION = COALESCE(VALUES(NARRATION), NARRATION),
                JOB_NO    = COALESCE(VALUES(JOB_NO), JOB_NO),
-               AMOUNT    = COALESCE(VALUES(AMOUNT), AMOUNT)`,
+               AMOUNT    = COALESCE(VALUES(AMOUNT), AMOUNT),
+               VAT_PERC  = VALUES(VAT_PERC),
+               VAT_AMT   = VALUES(VAT_AMT)`,
             [values]
           );
           console.log("NGP_ITEMS Insert/Update:", itemsResult.affectedRows);

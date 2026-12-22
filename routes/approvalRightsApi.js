@@ -24,6 +24,7 @@ const MODULES = [
   { code: "NGPRET", name: "Purchase Return [Non-Goods]" },
   { code: "PR1", name: "Purchase Requisition — check", note: "Purchase Manager: checks every requisition" },
   { code: "PR2", name: "Purchase Requisition — final approval", note: "General Manager: requisitions over AED 5,000" },
+  { code: "CHQRET", name: "Returned Cheque (Received)" },
 ];
 
 const s = (v) => String(v ?? "").trim();

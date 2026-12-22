@@ -4778,7 +4778,7 @@ app.get("/api/ngpnet/:vch", function (req, res) {
 app.get("/api/ngpitems/:vch", function (req, res) {
   connection.query(
     "select a.PRCH_NO,a.SR_NO, a.ACC_CODE," +
-    " b.ACC_HEAD, a.NARRATION , COALESCE(a.JOB_NO, 'N/A') AS JOB_NO, a.AMOUNT" +
+    " b.ACC_HEAD, a.NARRATION , COALESCE(a.JOB_NO, 'N/A') AS JOB_NO,a.VAT_PERC, a.AMOUNT" +
     " from ngp_items a left outer join  acc_mst b on b.ACC_CODE = a.ACC_CODE  WHERE  a.PRCH_NO =?  " +
     " AND a.ACC_CODE IS NOT NULL " +
     " ORDER BY a.SR_NO",
@@ -8112,4 +8112,10 @@ app.use("/api", authMiddleware, require("./routes/purReqRoutes")(connection));
 app.use("/api", authMiddleware, require("./routes/companySettingsRoutes")(connection));
 //
 app.use("/api", require("./routes/retentionRoutes")(connection));
+//
+app.use("/api", require("./routes/recurJvRoutes")(connection));
+//
+app.use("/api", require("./routes/chqReturnRoutes")(connection));
+//
+app.use("/api", require("./routes/copperRateRoutes")(connection));
 //
