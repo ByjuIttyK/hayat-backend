@@ -1,11 +1,12 @@
-// routes/retentionRoutes.js — Retention Register (Manufacturing Sales)        21-Dec-2026
+// routes/retentionRoutes.js — Retention Register (Manufacturing Sales)        21-Dec-2026, 22-Dec-2026
 // Register in HayatDb.js:  app.use("/api", require("./routes/retentionRoutes")(connection));
 // Needs:                   retentionReg.sql (RET_PERC, RET_MONTHS, HANDOVER_DATE, RET_CLAIM_* on job_card)
 //
 //   GET  /api/retention/list?received=1      one row per job with retention terms, with its invoices
-//   GET  /api/retention/job/:jobNo           one job: terms + customer (to set terms on a new job)
+//   GET  /api/retention/job/:jobNo           one job: terms, customer and its invoices (Set retention window)
 //   GET  /api/retention/jobs?q=              Job No. dropdown: up to 60 jobs matching no. / project / customer
 //   POST /api/retention/terms                { jobNo, retPerc, retMonths, handoverDate, remarks }
+//   POST /api/retention/remove               { jobNo }   takes the job off the register (clears its retention fields only)
 //   POST /api/retention/claim                { jobNo, claimDate, claimRef }   claimDate null = not claimed
 //
 // How the figures are worked out (decisions of 21-Dec-2026):
@@ -58,6 +59,18 @@ module.exports = function (connection) {
     return descCol;
   };
 
+  // customer column of job_card (a job without invoices still shows its customer)
+  let custCol;
+  const jobCustCol = async () => {
+    if (custCol !== undefined) return custCol;
+    const [cols] = await db().query(
+      `SELECT UPPER(COLUMN_NAME) AS C FROM information_schema.columns
+        WHERE table_schema = DATABASE() AND LOWER(table_name) = 'job_card'`);
+    const have = new Set(cols.map((c) => c.C));
+    custCol = ["CUST_CODE", "CUSTOMER_CODE", "CUS_CODE"].find((c) => have.has(c)) || null;
+    return custCol;
+  };
+
   /** invoices of these jobs with what is still open on each (AED) */
   async function invoicesOf(jobNos) {
     if (!jobNos.length) return [];
@@ -89,20 +102,21 @@ module.exports = function (connection) {
     const held = r2(Math.min(retention, open));
     return {
       invNo: inv.INV_NO, invDate: inv.INV_DATE, custCode: inv.CUST_CODE,
-      value: base, total, open, retention, held, received: r2(retention - held), lastSettled: inv.LAST_STLD || null,
+      value: base, vat, gross: r2(CFG.NET_INCLUDES_VAT ? net : net + vat), total, open, retention, held, received: r2(retention - held), lastSettled: inv.LAST_STLD || null,
     };
   };
 
   async function jobs(where, args) {
     const dc = await jobDescCol();
+    const cc = await jobCustCol();
     const [jobsRows] = await db().query(
-      `SELECT j.JOB_NO, ${dc ? `j.${dc}` : "NULL"} AS JOB_DESC, j.RET_PERC, j.RET_MONTHS,
+      `SELECT j.JOB_NO, ${dc ? `j.${dc}` : "NULL"} AS JOB_DESC, ${cc ? `j.${cc}` : "NULL"} AS JOB_CUST, j.RET_PERC, j.RET_MONTHS,
               DATE_FORMAT(j.HANDOVER_DATE,'%Y-%m-%d') AS HANDOVER_DATE,
               DATE_FORMAT(j.RET_CLAIM_DATE,'%Y-%m-%d') AS CLAIM_DATE, j.RET_CLAIM_REF, j.RET_REMARKS,
               DATE_FORMAT(DATE_ADD(j.HANDOVER_DATE, INTERVAL IFNULL(j.RET_MONTHS, ${CFG.DEFAULT_MONTHS}) MONTH),'%Y-%m-%d') AS DUE_DATE
          FROM job_card j WHERE ${where}`, args);
     const invs = await invoicesOf(jobsRows.map((j) => j.JOB_NO));
-    const codes = [...new Set(invs.map((i) => i.CUST_CODE).filter(Boolean))];
+    const codes = [...new Set([...invs.map((i) => i.CUST_CODE), ...jobsRows.map((j) => j.JOB_CUST)].filter(Boolean))];
     const names = new Map();
     if (codes.length) {
       const [n] = await db().query("SELECT AC_CODE, AC_HEAD FROM ac_list WHERE AC_CODE IN (?)", [codes]);
@@ -112,7 +126,7 @@ module.exports = function (connection) {
       const perc = Number(j.RET_PERC) || 0;
       const lines = invs.filter((i) => i.JOB_NO === j.JOB_NO).map((i) => invFigures(i, perc));
       const sum = (k) => r2(lines.reduce((s, l) => s + l[k], 0));
-      const cust = lines[0]?.custCode || "";
+      const cust = lines[0]?.custCode || j.JOB_CUST || "";
       const lastRcv = lines.filter((l) => l.received > 0).map((l) => l.lastSettled).filter(Boolean).sort().pop() || null;
       return {
         jobNo: j.JOB_NO, jobDesc: j.JOB_DESC || "", custCode: cust, custName: names.get(cust) || "",
@@ -126,16 +140,6 @@ module.exports = function (connection) {
   }
 
   // ── job search for the Job No. dropdown: ?q= matches job no., project or customer ──
-  let custCol;
-  const jobCustCol = async () => {
-    if (custCol !== undefined) return custCol;
-    const [cols] = await db().query(
-      `SELECT UPPER(COLUMN_NAME) AS C FROM information_schema.columns
-        WHERE table_schema = DATABASE() AND LOWER(table_name) = 'job_card'`);
-    const have = new Set(cols.map((c) => c.C));
-    custCol = ["CUST_CODE", "CUSTOMER_CODE", "CUS_CODE"].find((c) => have.has(c)) || null;
-    return custCol;
-  };
   router.get("/retention/jobs", async (req, res) => {
     try {
       const dc = await jobDescCol();
@@ -191,6 +195,28 @@ module.exports = function (connection) {
         [perc || null, months, isoDate(handoverDate), String(remarks ?? "").trim().slice(0, 200) || null, no]);
       if (!r.affectedRows) throw httpErr(404, `Job ${no} not found`);
       console.log(`[retention] terms of job ${no} set by ${userOf(req)}: ${perc}% / ${months} months / handover ${handoverDate || "-"}`);
+      res.json({ ok: true });
+    } catch (e) { fail(res, e); }
+  });
+
+  // Delete on the register: clears the retention fields of the job. The job, its invoices and the G/L are not touched.
+  router.post("/retention/remove", async (req, res) => {
+    try {
+      await jobDescCol();
+      const no = String((req.body && req.body.jobNo) || "").trim();
+      if (!no) throw httpErr(400, "Job no. is required");
+      const [[old]] = await db().query(
+        `SELECT RET_PERC, RET_MONTHS, DATE_FORMAT(HANDOVER_DATE,'%Y-%m-%d') AS HANDOVER_DATE,
+                DATE_FORMAT(RET_CLAIM_DATE,'%Y-%m-%d') AS RET_CLAIM_DATE, RET_REMARKS
+           FROM job_card WHERE JOB_NO = ?`, [no]);
+      if (!old) throw httpErr(404, `Job ${no} not found`);
+      if (old.RET_CLAIM_DATE) throw httpErr(409, `A release request was sent for job ${no}. Use Clear request first, then delete.`);
+      const [r] = await db().query(
+        `UPDATE job_card SET RET_PERC = NULL, RET_MONTHS = NULL, HANDOVER_DATE = NULL, RET_CLAIM_REF = NULL, RET_REMARKS = NULL
+          WHERE JOB_NO = ? AND RET_CLAIM_DATE IS NULL`, [no]);
+      if (!r.affectedRows) throw httpErr(409, `Job ${no} was changed by another user. Refresh and try again.`);
+      // old values go to the PM2 log, so a wrong delete can be keyed in again
+      console.log(`[retention] job ${no} removed from the register by ${userOf(req)}; was ${JSON.stringify(old)}`);
       res.json({ ok: true });
     } catch (e) { fail(res, e); }
   });
