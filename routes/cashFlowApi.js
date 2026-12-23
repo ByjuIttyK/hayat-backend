@@ -442,32 +442,66 @@ module.exports = function (connection) {
         if (noFx.length) warn.push(`STL ${noFx.join(", ")}: currency is not AED or USD — left out.`);
       } catch (e) { if (e.code !== "ER_NO_SUCH_TABLE") warn.push(`Short Term Loans not read (${e.sqlMessage || e.message}).`); }
 
-      /* salaries and regular expenses: average actual cash paid in the last full months */
+      /* salaries and regular expenses.
+         Accounts ticked Monthly Exp. in Account Master (acc_mst.MONTHLY_EXP = 'Y') are the regular expenses, each at its
+         average ledger charge (Dr - Cr) of the last full months. If none is ticked: average cash paid, as before.
+         A ticked salary account goes to the Salaries line; that line is the higher of cash paid and the ticked accounts. */
       let salM = 0, expM = 0;
-      if (cl.cash.length) {
+      const expAcc = [];
+      {
         const n = Math.min(12, Math.max(1, Number(st.AVG_MONTHS) || 3));
+        const months = `${n} month${n === 1 ? "" : "s"}`;
         const firstThis = `${today.slice(0, 7)}-01`;
         const hFrom = (() => { const d = new Date(firstThis + "T00:00:00Z"); d.setUTCMonth(d.getUTCMonth() - n); return d.toISOString().slice(0, 10); })();
         const hTo = addD(firstThis, -1);
-        const rows = await byAccount(cl.cash, hFrom, hTo);
-        let sal = 0, exp = 0;
-        for (const r of rows) {
-          const l = cl.lineOf(r.ACC_CODE);
-          if (l === "OP_SAL") sal += Number(r.AMT) || 0;
-          if (l === "OP_EXP" || l === "OP_BANK") exp += Number(r.AMT) || 0;
+        let cashSal = 0, cashExp = 0;
+        if (cl.cash.length) {
+          let sal = 0, exp = 0;
+          for (const r of await byAccount(cl.cash, hFrom, hTo)) {
+            const l = cl.lineOf(r.ACC_CODE);
+            if (l === "OP_SAL") sal += Number(r.AMT) || 0;
+            if (l === "OP_EXP" || l === "OP_BANK") exp += Number(r.AMT) || 0;
+          }
+          cashSal = r2(Math.max(0, -sal) / n); cashExp = r2(Math.max(0, -exp) / n);
         }
-        salM = r2(Math.max(0, -sal) / n); expM = r2(Math.max(0, -exp) / n);
+        try {
+          const marked = await q(`SELECT a.ACC_CODE, a.ACC_HEAD, a.SCHEDULE_REQ,
+                                         (SELECT SUM(CASE WHEN t.DB_CR = 'D' THEN t.AMOUNT ELSE -t.AMOUNT END) FROM tran_acc t
+                                           WHERE t.ACC_CODE = a.ACC_CODE AND t.DATTE >= ? AND t.DATTE < ?) AS CHG
+                                    FROM acc_mst a WHERE a.MONTHLY_EXP = 'Y' ORDER BY a.ACC_CODE`, [hFrom, firstThis]);
+          for (const a of marked) {
+            const head = String(a.ACC_HEAD || a.ACC_CODE).trim();
+            const isSal = cl.lineOf(a.ACC_CODE) === "OP_SAL" || /\b(SALARY|SALARIES|WAGES)\b/i.test(head);
+            expAcc.push({ C: String(a.ACC_CODE).trim(), P: head, M: r2(Math.max(0, Number(a.CHG) || 0) / n), S: a.SCHEDULE_REQ === "Y", L: isSal ? "OUT_SAL" : "OUT_EXP" });
+          }
+          const none = expAcc.filter((a) => a.M < 0.005);
+          if (none.length) warn.push(`Monthly expenses with no ledger charge in the last ${months}, so shown as 0: ${none.map((a) => a.P).join(", ")}.`);
+        } catch (e) {
+          warn.push(e.code === "ER_BAD_FIELD_ERROR" ? "Monthly Exp. marks are not used: run acc_schedule_req.sql (and acc_monthly_exp.sql) first." : `Monthly Exp. marks not read (${e.sqlMessage || e.message}).`);
+        }
+        const mSal = expAcc.filter((a) => a.L === "OUT_SAL" && a.M > 0), mExp = expAcc.filter((a) => a.L === "OUT_EXP" && a.M > 0);
+        const tSal = r2(mSal.reduce((t, a) => t + a.M, 0));
+        salM = Math.max(cashSal, tSal);
+        expM = expAcc.some((a) => a.L === "OUT_EXP") ? r2(mExp.reduce((t, a) => t + a.M, 0)) : cashExp;
+
+        const ref = `Average of ${months}`;
         const day = Math.min(28, Math.max(1, Number(st.SAL_DAY) || 5));
         for (let m = 0; m < 14; m++) {
           const d = new Date(firstThis + "T00:00:00Z"); d.setUTCMonth(d.getUTCMonth() + m); d.setUTCDate(day);
           const iso = d.toISOString().slice(0, 10);
-          if (iso >= today && iso <= end) push("OUT_SAL", iso, "", "Salaries", `Average of ${n} month${n === 1 ? "" : "s"}`, salM);
+          if (iso < today || iso > end) continue;
+          for (const a of mSal) push("OUT_SAL", iso, a.C, a.P, ref, a.M);
+          if (salM - tSal > 0.005) push("OUT_SAL", iso, "", mSal.length ? "Other salaries paid" : "Salaries", ref, r2(salM - tSal));
         }
-        const wk = r2(expM * 7 / 30.44);
-        for (let d = today; d <= end; d = addD(d, 7)) push("OUT_EXP", d, "", "Regular expenses", `Average of ${n} month${n === 1 ? "" : "s"} · weekly share`, wk);
+        const week = (v) => r2(v * 7 / 30.44);
+        const byAcc = expAcc.some((a) => a.L === "OUT_EXP");
+        for (let d = today; d <= end; d = addD(d, 7)) {
+          if (byAcc) { for (const a of mExp) push("OUT_EXP", d, a.C, a.P, `${ref} \u00b7 weekly share`, week(a.M)); }
+          else if (expM > 0) push("OUT_EXP", d, "", "Regular expenses", `${ref} \u00b7 weekly share`, week(expM));
+        }
       }
 
-      res.json({ today, end, opening, settings: { ...st, MIN_BAL: Number(st.MIN_BAL) }, salMonthly: salM, expMonthly: expM, items, warnings: warn });
+      res.json({ today, end, opening, settings: { ...st, MIN_BAL: Number(st.MIN_BAL) }, salMonthly: salM, expMonthly: expM, expAcc, items, warnings: warn });
     } catch (e) { fail(res, "cf/forecast:", e); }
   });
 
