@@ -1945,7 +1945,7 @@ app.get("/api/MaxVchrNo/:Tp", function (req, res) {
 app.get("/api/lpoitemget", function (req, res) {
   console.log(req.params);
   connection.query(
-    "select LPO_NO,SR_NO, JOB_NO, ITEM_CODE,ITEM_NAME, PART_NO,QTY, UNIT," +
+    "select LPO_NO,SR_NO, JOB_NO, ITEM_CODE,ITEM_NAME, PART_NO,QTY, UNIT,JOB_NO," +
     "RATE " +
     "FROM lpo_items ",
     [req.params.id],
@@ -2577,34 +2577,6 @@ app.get("/api/lpoMaxNo", function (req, res) {
       res.json({ maxValue: nextLpoNo });
     }
   );
-});
-
-//Customer Put - ADD
-app.post("/api/lpoupd", function (req, res, next) {
-  Pmode = "INSERT";
-  let lpo = req.body;
-  console.log("Entered lpoud SERVER");
-  console.log("lpoupd **", req.body);
-  let sql =
-    "INSERT INTO lpo_items (LPO_NO,LPO_DATE,SUP_CODE,ITEM_CODE,QTY,RATE) VALUES " +
-    "('" +
-    lpo[0].LPO_NO +
-    "','" +
-    lpo[0].LPO_DATE +
-    "','" +
-    lpo[0].SUP_CODE +
-    "','" +
-    lpo[0].ITEM_CODE +
-    "'," +
-    lpo[0].QTY +
-    "," +
-    lpo[0].RATE +
-    ")";
-  connection.query(sql, function (error, results, fields) {
-    if (error) throw error;
-    res.end(JSON.stringify(results));
-    conn.close();
-  });
 });
 app.post("/api/lpoHdrUpd", function (req, res, next) {
   Pmode = "INSERT";
@@ -6430,7 +6402,7 @@ app.get("/api/lpoitems/:po", function (req, res) {
   console.log(req.params.po);
 
   connection.query(
-    "select a.LPO_NO,a.JOB_NO,a.SR_NO,a.MAIN_SR_NO,a.ITEM_CODE , a.ITEM_NAME ,COALESCE(a.PART_NO, b.ARTICLE_CODE) AS PART_NO, a.QTY, a.UNIT ,a.RATE ," +
+    "select a.LPO_NO,a.JOB_NO,a.SR_NO,a.MAIN_SR_NO,a.JOB_NO,a.ITEM_CODE , a.ITEM_NAME ,COALESCE(a.PART_NO, b.ARTICLE_CODE) AS PART_NO, a.QTY, a.UNIT ,a.RATE ," +
     " round(a.qty*a.rate,2) AMOUNT" +
     " FROM lpo_items a  " +
     " Left Outer join item_mst b on a.ITEM_CODE = b.ITEM_CODE " +
@@ -8120,3 +8092,6 @@ app.use("/api", require("./routes/chqReturnRoutes")(connection));
 app.use("/api", require("./routes/copperRateRoutes")(connection));
 //
 app.use("/api", require("./routes/yearEndRoutes")(connection));
+//
+app.use("/api", authMiddleware, require("./routes/supEnqRoutes")(connection));
+//

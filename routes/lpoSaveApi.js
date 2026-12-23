@@ -128,8 +128,8 @@ module.exports = function (connection) {
           // provisional number the screen showed before the save.
           // Straight VALUES(...) assignment — no COALESCE — so a field the user
           // cleared on screen is actually cleared in the table.
-          const itemsQuery = `
-            INSERT INTO lpo_items (LPO_NO, SR_NO, MAIN_SR_NO, ITEM_CODE, ITEM_NAME, PART_NO, QTY, UNIT, RATE, CAT_CODE)
+         const itemsQuery = `
+            INSERT INTO lpo_items (LPO_NO, SR_NO, MAIN_SR_NO, ITEM_CODE, ITEM_NAME, PART_NO, QTY, UNIT, RATE, CAT_CODE, JOB_NO)
             VALUES ?
             ON DUPLICATE KEY UPDATE
               MAIN_SR_NO = VALUES(MAIN_SR_NO),
@@ -139,10 +139,11 @@ module.exports = function (connection) {
               QTY        = VALUES(QTY),
               UNIT       = VALUES(UNIT),
               RATE       = VALUES(RATE),
-              CAT_CODE   = VALUES(CAT_CODE)`;
+              CAT_CODE   = VALUES(CAT_CODE),
+              JOB_NO     = VALUES(JOB_NO)`;
           const values = lpoItems.map((row) => [
             lpoNo, row.SR_NO, row.MAIN_SR_NO, row.ITEM_CODE, row.ITEM_NAME, row.PART_NO,
-            row.QTY, row.UNIT, row.RATE, row.CAT_CODE,
+            row.QTY, row.UNIT, row.RATE, row.CAT_CODE, row.JOB_NO || null,
           ]);
           const itemsResult = await q(conn, itemsQuery, [values]);
           console.log("lpo_items Insert/Update:", itemsResult.affectedRows);
