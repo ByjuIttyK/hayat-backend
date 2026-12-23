@@ -4,7 +4,7 @@
 //   app.use("/api", authMiddleware, require("./routes/accBrowApi")(connection));
 //
 //   GET  /api/acc-monthly                               report lines that are expenses, and the accounts ticked
-//   POST /api/acc-monthly        { acode, on, field? }  tick / untick one account
+//   POST /api/acc-monthly        { acode | acodes[], on, field? }  tick / untick one account, or many at once
 //                                                       field "M" (default) = MONTHLY_EXP, "S" = SCHEDULE_REQ
 //   GET  /api/acc-mini-ledger    ?acode&from&to         opening balance and lines (yyyy-mm-dd)
 const express = require("express");
@@ -34,19 +34,24 @@ module.exports = function (connection) {
     } catch (e) { fail(res, "monthly list", e, "Could not read the monthly expense marks"); }
   });
 
+  // Schedule is a sub-choice of Monthly Exp., so ticking Schedule ticks both.
   router.post("/acc-monthly", async (req, res) => {
-    const acode = s(req.body?.acode), on = req.body?.on === true, sched = req.body?.field === "S";
-    if (!acode) return res.status(400).json({ error: "Account code is required" });
+    const on = req.body?.on === true, sched = req.body?.field === "S", many = Array.isArray(req.body?.acodes);
+    const codes = [...new Set((many ? req.body.acodes : [req.body?.acode]).map(s).filter(Boolean))];
+    if (!codes.length) return res.status(400).json({ error: "Account code is required" });
     try {
-      const [a] = await query(
-        "SELECT a.MONTHLY_EXP, EXISTS (SELECT 1 FROM rpln_mst r WHERE r.REPORT_LN = a.REPORT_LN AND r.PRIMARY_GROUP >= ?) AS EXPENSE FROM acc_mst a WHERE a.ACC_CODE = ?",
-        [EXPENSE_FROM, acode]);
-      if (!a) return res.status(404).json({ error: `Account ${acode} is not found. Save it first.` });
-      if (on && !Number(a.EXPENSE)) return res.status(400).json({ error: `${acode} is not an expense account` });
-      if (on && sched && a.MONTHLY_EXP !== "Y") return res.status(400).json({ error: `Tick Monthly Exp. of ${acode} first` });
-      await query(`UPDATE acc_mst SET ${sched ? "SCHEDULE_REQ" : "MONTHLY_EXP"} = ?, LAST_EDITED_BY = ?, LAST_EDITED_ON = NOW() WHERE ACC_CODE = ?`,
-        [on ? "Y" : "N", s(req.user?.username).slice(0, 30) || null, acode]);
-      res.json({ ok: true });
+      const rows = await query(
+        "SELECT a.ACC_CODE, EXISTS (SELECT 1 FROM rpln_mst r WHERE r.REPORT_LN = a.REPORT_LN AND r.PRIMARY_GROUP >= ?) AS EXPENSE FROM acc_mst a WHERE a.ACC_CODE IN (?)",
+        [EXPENSE_FROM, codes]);
+      if (!many && !rows.length) return res.status(404).json({ error: `Account ${codes[0]} is not found. Save it first.` });
+      const good = rows.filter((r) => !on || Number(r.EXPENSE)).map((r) => r.ACC_CODE);
+      if (!good.length) return res.status(400).json({ error: many ? "None of these is an expense account" : `${codes[0]} is not an expense account` });
+      const yn = on ? "Y" : "N";
+      const set = !sched ? "MONTHLY_EXP = ?" : on ? "MONTHLY_EXP = 'Y', SCHEDULE_REQ = ?" : "SCHEDULE_REQ = ?";
+      const differs = !sched ? "MONTHLY_EXP <> ?" : on ? "(MONTHLY_EXP <> 'Y' OR SCHEDULE_REQ <> ?)" : "SCHEDULE_REQ <> ?";
+      const r = await query(`UPDATE acc_mst SET ${set}, LAST_EDITED_BY = ?, LAST_EDITED_ON = NOW() WHERE ACC_CODE IN (?) AND ${differs}`,
+        [yn, s(req.user?.username).slice(0, 30) || null, good, yn]);
+      res.json({ ok: true, changed: r.affectedRows });
     } catch (e) { fail(res, "monthly save", e, "Could not save the mark"); }
   });
 
