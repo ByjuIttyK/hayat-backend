@@ -8096,3 +8096,6 @@ app.use("/api", require("./routes/yearEndRoutes")(connection));
 app.use("/api", authMiddleware, require("./routes/supEnqRoutes")(connection));
 //
 app.use("/api", authMiddleware, require("./routes/accBrowApi")(connection));
+//
+app.use("/api", authMiddleware, require("./routes/acLedgerMobApi")(connection));
+//
