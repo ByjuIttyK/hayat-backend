@@ -8099,3 +8099,7 @@ app.use("/api", authMiddleware, require("./routes/accBrowApi")(connection));
 //
 app.use("/api", authMiddleware, require("./routes/acLedgerMobApi")(connection));
 //
+app.use("/api", authMiddleware, require("./routes/ownerWeeklyApi")(connection));
+//
+app.use("/api", authMiddleware, require("./routes/fcOtherExpApi")(connection));
+//
