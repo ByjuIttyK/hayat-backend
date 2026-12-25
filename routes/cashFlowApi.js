@@ -444,7 +444,7 @@ module.exports = function (connection) {
 
       /* salaries and regular expenses.
          Accounts ticked Monthly Exp. in Account Master (acc_mst.MONTHLY_EXP = 'Y') are the regular expenses, each at its
-         average ledger charge (Dr - Cr) of the last full months. If none is ticked: average cash paid, as before.
+         average debit total of the last full months (credits are not deducted). If none is ticked: average cash paid, as before.
          A ticked salary account goes to the Salaries line; that line is the higher of cash paid and the ticked accounts. */
       let salM = 0, expM = 0;
       const expAcc = [];
@@ -466,13 +466,13 @@ module.exports = function (connection) {
         }
         try {
           const marked = await q(`SELECT a.ACC_CODE, a.ACC_HEAD, a.SCHEDULE_REQ,
-                                         (SELECT SUM(CASE WHEN t.DB_CR = 'D' THEN t.AMOUNT ELSE -t.AMOUNT END) FROM tran_acc t
+                                         (SELECT SUM(CASE WHEN t.DB_CR = 'D' THEN t.AMOUNT ELSE 0 END) FROM tran_acc t
                                            WHERE t.ACC_CODE = a.ACC_CODE AND t.DATTE >= ? AND t.DATTE < ?) AS CHG
                                     FROM acc_mst a WHERE a.MONTHLY_EXP = 'Y' ORDER BY a.ACC_CODE`, [hFrom, firstThis]);
           for (const a of marked) {
             const head = String(a.ACC_HEAD || a.ACC_CODE).trim();
             const isSal = cl.lineOf(a.ACC_CODE) === "OP_SAL" || /\b(SALARY|SALARIES|WAGES)\b/i.test(head);
-            expAcc.push({ C: String(a.ACC_CODE).trim(), P: head, M: r2(Math.max(0, Number(a.CHG) || 0) / n), S: a.SCHEDULE_REQ === "Y", L: isSal ? "OUT_SAL" : "OUT_EXP" });
+            expAcc.push({ C: String(a.ACC_CODE).trim(), P: head, T: r2(Math.max(0, Number(a.CHG) || 0)), M: r2(Math.max(0, Number(a.CHG) || 0) / n), S: a.SCHEDULE_REQ === "Y", L: isSal ? "OUT_SAL" : "OUT_EXP" });
           }
           const none = expAcc.filter((a) => a.M < 0.005);
           if (none.length) warn.push(`Monthly expenses with no ledger charge in the last ${months}, so shown as 0: ${none.map((a) => a.P).join(", ")}.`);

@@ -1,10 +1,10 @@
 // routes/fcOtherExpApi.js - Cash Flow Forecast: other expense accounts, selected on the forecast screen   24-Dec-2026
-//   GET  /api/fc-other-exp                 expense accounts not ticked Monthly Exp., with their charge of the last 12 full months
+//   GET  /api/fc-other-exp                 expense accounts not ticked Monthly Exp., with their debit total of the last 12 full months
 //   POST /api/fc-other-exp  { acode, on }  select / remove one account (acc_mst.FORECAST_SEL)
 //   POST /api/fc-other-exp/amt  { acode, dates, amount }   amount typed for these weeks (fc_other_amt); null = back to the average   25-Dec-2026
 //
 // Expense account = its report line has rpln_mst.PRIMARY_GROUP 04 or above, the same rule as Account Master.
-// Accounts with no charge are left out. The average is over 12 months, not the 3 of the monthly expenses:
+// CHG = debits only, credits are not deducted. Accounts with no debit are left out. The average is over 12 months, not the 3 of the monthly expenses:
 // these accounts are charged now and then (licence, insurance), and 3 months would show them far too high or as nothing.
 // Material cost (LEFT_OUT) is not listed: it is paid through the supplier invoices, which have their own line in the forecast.
 // The Year End JV (tran type 47) is not counted: it closes every expense account to zero.
@@ -41,7 +41,7 @@ module.exports = function (connection) {
       const rows = await query(
         `SELECT a.ACC_CODE, a.ACC_HEAD, a.FORECAST_SEL, GREATEST(COALESCE(x.CHG, 0), 0) AS CHG
            FROM acc_mst a
-           LEFT JOIN (SELECT ACC_CODE, SUM(CASE WHEN DB_CR = 'D' THEN AMOUNT ELSE -AMOUNT END) AS CHG
+           LEFT JOIN (SELECT ACC_CODE, SUM(CASE WHEN DB_CR = 'D' THEN AMOUNT ELSE 0 END) AS CHG
                    FROM tran_acc WHERE DATTE >= ? AND DATTE < ? AND TRAN_TYPE <> ? GROUP BY ACC_CODE) x ON x.ACC_CODE = a.ACC_CODE
           WHERE COALESCE(a.MONTHLY_EXP, 'N') <> 'Y' AND (x.CHG > 0.005${withAmt.length ? " OR a.ACC_CODE IN (?)" : ""})
             AND ${LEFT_OUT.map(() => "a.ACC_CODE NOT LIKE ?").join(" AND ")}
