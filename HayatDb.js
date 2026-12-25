@@ -8103,3 +8103,6 @@ app.use("/api", authMiddleware, require("./routes/ownerWeeklyApi")(connection));
 //
 app.use("/api", authMiddleware, require("./routes/fcOtherExpApi")(connection));
 //
+app.use("/api", require("./routes/doSignApi").phone(connection));
+//
+app.use("/api", authMiddleware, require("./routes/doSignApi")(connection));
