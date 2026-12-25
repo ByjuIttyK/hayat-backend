@@ -190,6 +190,7 @@ app.use("/voicepair", voiceRoutes.pairing());
 
 const scanPairApi = require("./routes/scanPairApi");
 app.use("/api", scanPairApi(connection));
+app.use("/api", require("./routes/doSignApi").phone(connection));
 
 
 // ── Company details from the company table (public — used by the login page) ──
@@ -8103,6 +8104,6 @@ app.use("/api", authMiddleware, require("./routes/ownerWeeklyApi")(connection));
 //
 app.use("/api", authMiddleware, require("./routes/fcOtherExpApi")(connection));
 //
-app.use("/api", require("./routes/doSignApi").phone(connection));
+
 //
 app.use("/api", authMiddleware, require("./routes/doSignApi")(connection));
