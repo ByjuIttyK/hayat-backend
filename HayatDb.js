@@ -8115,3 +8115,5 @@ app.use("/api", authMiddleware, require("./routes/jobClosingRoutes")(connection)
 //
 app.use("/api", authMiddleware, require("./routes/supplierPerformanceRoutes")(connection));
 //
+app.use("/api", authMiddleware, require("./routes/masterCheckRoutes")(connection));
+//
