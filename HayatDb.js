@@ -8117,3 +8117,7 @@ app.use("/api", authMiddleware, require("./routes/supplierPerformanceRoutes")(co
 //
 app.use("/api", authMiddleware, require("./routes/masterCheckRoutes")(connection));
 //
+app.use("/api", authMiddleware, require("./routes/qualityRoutes")(connection));
+//
+app.use("/api", authMiddleware, require("./routes/quotFollowRoutes")(connection));
+//
