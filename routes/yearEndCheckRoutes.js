@@ -2,13 +2,12 @@
 //
 // Register in HayatDb.js, below your other authMiddleware lines (the admin override needs the login):
 //   app.use("/api", authMiddleware, require("./routes/yearEndCheckRoutes")(connection));
-// Tables: yearEndCheck.sql.  Right to confirm, accept and close jobs: YEAREND in the Approvals tab (same as Year End JV).
+// Tables: yearEndCheck.sql.  Right to confirm and accept: YEAREND in the Approvals tab (same as Year End JV).
 //
 //   GET  /api/year-end-check?year=2026       all items with their result
 //   POST /api/year-end-check/mark            { year, item, remarks }   user confirmation, or acceptance with a reason
 //   POST /api/year-end-check/unmark          { year, item }
 //   POST /api/year-end-check/override        { year, remarks }         admin only: post the Year End JV with items open
-//   POST /api/year-end-check/jobs            { year, jobs[], close }   close / reopen jobs (job_card.CLOSED)
 //
 // yearEndRoutes.js calls gate() before posting, so the block can't be passed from the screen.
 //
@@ -24,7 +23,7 @@ const CFG = {
   MODULE: "YEAREND",
   BANKS: ["111-011-0-001"],              // bank accounts that must be reconciled: RAK BANK (AED)
   PDC_ISSUED: "201-002-0-001",
-  WIP_LINE: "126", WIP_JOB: /^126-001-(.+)-\d+$/,      // W.I.P. account of a job: 126-001-<job>-1
+  WIP_LINE: "126", WIP_JOB: /^126-00[123]-(.+)-\d+$/,      // W.I.P. accounts of a job: 126-001 / 002 / 003-<job>
   VAT_TOL: 0.05,                          // VAT difference per document that is only rounding
   SMALL: 1,                               // AED
   ROWS: 300,                              // detail lines sent to the screen; the count is always the full count
@@ -213,11 +212,11 @@ const ITEMS = [
   } },
   { id: "job", async run(c) {
     const l = await jobsToClose(c);
-    const closed = await c.q(
-      `SELECT l.REF_NO AS job, MAX(l.DONE_ON) AS o, ${D("MAX(l.DONE_ON)")} AS d, COALESCE(MAX(j.PROJ_NAME), '') AS proj FROM year_end_check_log l JOIN job_card j ON j.JOB_NO = l.REF_NO AND j.CLOSED = 'Y'
-        WHERE l.YEAR_NO = ? AND l.ITEM = 'job' AND l.ACTION = 'CLOSE' GROUP BY l.REF_NO ORDER BY o DESC`, [c.year]);
-    return { ...res(l.length, l.length ? `${plural(l.length, "job")} invoiced in full, still open` : "None open", ["Job", "Project", "Customer", "Last invoice", "Invoiced", "W.I.P."], l.map((j) => [j.job, j.proj, j.cust, j.last, j.inv, j.wip]), [4, 5]),
-      closed: closed.map((x) => [x.job, x.proj, x.d]) };
+    const isClosed = new Set((await c.q("SELECT JOB_NO AS j FROM job_card WHERE CLOSED = 'Y'")).map((r) => s(r.j)));
+    const late = [...await wipByJob(c)].filter(([j, b]) => isClosed.has(j) && Math.abs(b) >= 0.01);
+    const text = [l.length ? `${plural(l.length, "job")} invoiced in full, still open` : "", late.length ? `${plural(late.length, "closed job")} with W.I.P.` : ""].filter(Boolean).join(", ");
+    return res(l.length + late.length, text || "None open", ["Job", "Project", "Customer", "Last invoice", "Invoiced", "W.I.P."],
+      [...l.map((j) => [j.job, j.proj, j.cust, j.last, j.inv, j.wip]), ...late.map(([j, b]) => [j, "Closed, cost came later", "", "", "", b])], [4, 5]);
   } },
   { id: "wip", hand: true, async run(c) {
     const l = [...await wipByJob(c)].filter(([, b]) => Math.abs(b) >= 0.01).sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]));
@@ -403,23 +402,6 @@ module.exports = function (connection) {
     const open = must.filter((it, k) => stateOf(it, found[k], marks.get(it.id), true) !== "D");
     if (!open.length) throw httpErr(400, "Nothing is pending, so no override is needed");
     return put(y, "OVERRIDE", "O", open.length, open.map((i) => i.id).join(","), remarks, req, "OVERRIDE");
-  }));
-
-  router.post("/year-end-check/jobs", route(async (req) => {
-    await mustRight(req);
-    const y = yearOf(req.body && req.body.year), close = req.body.close !== false, want = [...new Set((Array.isArray(req.body.jobs) ? req.body.jobs : []).map(s).filter(Boolean))];
-    if (!want.length) throw httpErr(400, "Tick the jobs first");
-    const c = context(db(), req, y);
-    const allowed = new Set(close ? (await jobsToClose(c)).map((j) => j.job)
-      : (await c.q("SELECT DISTINCT REF_NO AS j FROM year_end_check_log WHERE YEAR_NO = ? AND ITEM = 'job' AND ACTION = 'CLOSE'", [y])).map((r) => s(r.j)));
-    const bad = want.filter((j) => !allowed.has(j));
-    if (bad.length) throw httpErr(409, `Job ${bad.slice(0, 5).join(", ")} has changed. Check again.`);
-    return tx(async (conn) => {
-      await conn.query("UPDATE job_card SET CLOSED = ? WHERE JOB_NO IN (?)", [close ? "Y" : "N", want]);
-      const u = userOf(req), now = new Date();
-      await conn.query("INSERT INTO year_end_check_log (YEAR_NO, ITEM, ACTION, REF_NO, DONE_BY, DONE_ON) VALUES ?", [want.map((j) => [y, "job", close ? "CLOSE" : "REOPEN", j, u, now])]);
-      return { count: want.length };
-    });
   }));
 
   return router;
