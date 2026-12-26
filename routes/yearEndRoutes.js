@@ -20,6 +20,7 @@ const express = require("express");
 const crypto = require("crypto");
 const { checkPeriodOpen } = require("./periodLockApi");
 const { canApprove } = require("./approvalRightsApi");
+const { gate } = require("./yearEndCheckRoutes");          // Year-End Checklist, 25-Dec-2026
 
 const CFG = {
   TT: "47", TT_NAME: "YEAR END JV",
@@ -111,7 +112,7 @@ module.exports = function (connection) {
   const netOf = (lines) => r2(lines.reduce((s, l) => s + l.bal, 0));          // + loss, - profit
 
   /** k: ok, warn (can still post) or stop */
-  async function checks(conn, y, lines, closed) {
+  async function checks(conn, y, lines, closed, req) {
     const out = [], add = (k, t) => out.push({ k, t }), ye = yeDate(y), before = yeDate(y - 1);
     if (todayUae() > ye) add("ok", "The year has ended.");
     else if (testMode()) add("warn", "The year has not ended. Posting is allowed because this server is in test mode.");
@@ -154,6 +155,12 @@ module.exports = function (connection) {
       .catch((e) => { if (e.code === "ER_NO_SUCH_TABLE") return [[{ N: 0 }]]; throw e; });
     if (Number(au.N)) add("warn", `${Number(au.N).toLocaleString("en-US")} voucher(s) of ${y} are not audited yet.`);
     if (!lines.length) add("stop", "No income or expense balance to close.");
+
+    // Year-End Checklist: the items needed for closing, unless admin has allowed it with a reason
+    const cl = await gate(db(), req, y);
+    if (cl.open.length) add("stop", `Year-End Checklist: ${cl.open.join(", ")} not finished.`);
+    else if (cl.override) add("warn", `Year-End Checklist: items are open, allowed by ${cl.override.by} on ${cl.override.on}. ${cl.override.reason}`);
+    else add("ok", "Year-End Checklist is complete.");
     return out;
   }
 
@@ -185,7 +192,7 @@ module.exports = function (connection) {
     }
     // an account from before this module, and nothing left to close: closed earlier
     if (acc && !c && !live.length) return { ...base, status: "C", lines: [], net: 0, stamp: "", checks: [{ k: "ok", t: "All income and expense accounts are nil at the year end." }] };
-    return { ...base, status: acc ? "O" : "N", lines: live, net: netOf(live), stamp: stampOf(live), checks: await checks(conn, y, live, closed) };
+    return { ...base, status: acc ? "O" : "N", lines: live, net: netOf(live), stamp: stampOf(live), checks: await checks(conn, y, live, closed, req) };
   }));
 
   router.post("/year-end/open-account", route(async (req) => {
@@ -223,7 +230,7 @@ module.exports = function (connection) {
       if (!acc || !accs.some((a) => a.code === acc.code)) throw httpErr(400, `Create the P&L account for ${y} first`);
       if (closed.some((c) => c.year === y && c.status === "P")) throw httpErr(409, `${y} is already posted, JV ${no}`);
       const lines = await balances(conn, ye);
-      const stop = (await checks(conn, y, lines, closed)).find((c) => c.k === "stop");
+      const stop = (await checks(conn, y, lines, closed, req)).find((c) => c.k === "stop");
       if (stop) throw httpErr(400, stop.t);
       if (stampOf(lines) !== String(req.body.stamp || "")) throw httpErr(409, "An entry has changed the balances since the JV was generated. Generate again and check the lines. Nothing was posted.");
       const [[used]] = await conn.query("SELECT COUNT(*) AS N FROM tran_acc WHERE TRAN_TYPE = ? AND VCHR_NO = ?", [CFG.TT, no]);

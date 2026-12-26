@@ -8103,7 +8103,10 @@ app.use("/api", authMiddleware, require("./routes/acLedgerMobApi")(connection));
 app.use("/api", authMiddleware, require("./routes/ownerWeeklyApi")(connection));
 //
 app.use("/api", authMiddleware, require("./routes/fcOtherExpApi")(connection));
-//
 
 //
 app.use("/api", authMiddleware, require("./routes/doSignApi")(connection));
+//
+app.use("/api", require("./routes/rvRealisedRoutes")(connection));
+//
+app.use("/api", authMiddleware, require("./routes/yearEndCheckRoutes")(connection));
