@@ -445,6 +445,7 @@ module.exports = function (connection) {
       /* salaries and regular expenses.
          Accounts ticked Monthly Exp. in Account Master (acc_mst.MONTHLY_EXP = 'Y') are the regular expenses, each at its
          average debit total of the last full months (credits are not deducted). If none is ticked: average cash paid, as before.
+         A week with an amount typed on the screen (fc_other_amt) takes that amount instead of the average.   26-Dec-2026
          A ticked salary account goes to the Salaries line; that line is the higher of cash paid and the ticked accounts. */
       let salM = 0, expM = 0;
       const expAcc = [];
@@ -474,12 +475,17 @@ module.exports = function (connection) {
             const isSal = cl.lineOf(a.ACC_CODE) === "OP_SAL" || /\b(SALARY|SALARIES|WAGES)\b/i.test(head);
             expAcc.push({ C: String(a.ACC_CODE).trim(), P: head, T: r2(Math.max(0, Number(a.CHG) || 0)), M: r2(Math.max(0, Number(a.CHG) || 0) / n), S: a.SCHEDULE_REQ === "Y", L: isSal ? "OUT_SAL" : "OUT_EXP" });
           }
-          const none = expAcc.filter((a) => a.M < 0.005);
+          // amounts typed for the weeks still to come: X = { date: amount }
+          const typed = expAcc.length ? await q("SELECT ACC_CODE, DATE_FORMAT(PAY_DATE,'%Y-%m-%d') AS D, AMOUNT FROM fc_other_amt WHERE PAY_DATE >= ? AND ACC_CODE IN (?)", [today, expAcc.map((a) => a.C)])
+            .catch((e) => { if (e.code !== "ER_NO_SUCH_TABLE") throw e; warn.push("Typed amounts are not used: run fc_other_amt.sql first."); return []; }) : [];
+          for (const a of expAcc) a.X = {};
+          for (const t of typed) { const a = expAcc.find((x) => x.C === String(t.ACC_CODE).trim()); if (a) a.X[t.D] = r2(t.AMOUNT); }
+          const none = expAcc.filter((a) => a.M < 0.005 && !Object.keys(a.X).length);
           if (none.length) warn.push(`Monthly expenses with no ledger charge in the last ${months}, so shown as 0: ${none.map((a) => a.P).join(", ")}.`);
         } catch (e) {
           warn.push(e.code === "ER_BAD_FIELD_ERROR" ? "Monthly Exp. marks are not used: run acc_schedule_req.sql (and acc_monthly_exp.sql) first." : `Monthly Exp. marks not read (${e.sqlMessage || e.message}).`);
         }
-        const mSal = expAcc.filter((a) => a.L === "OUT_SAL" && a.M > 0), mExp = expAcc.filter((a) => a.L === "OUT_EXP" && a.M > 0);
+        const mSal = expAcc.filter((a) => a.L === "OUT_SAL" && a.M > 0), mExp = expAcc.filter((a) => a.L === "OUT_EXP" && (a.M > 0 || Object.keys(a.X || {}).length));
         const tSal = r2(mSal.reduce((t, a) => t + a.M, 0));
         salM = Math.max(cashSal, tSal);
         expM = expAcc.some((a) => a.L === "OUT_EXP") ? r2(mExp.reduce((t, a) => t + a.M, 0)) : cashExp;
@@ -496,7 +502,14 @@ module.exports = function (connection) {
         const week = (v) => r2(v * 7 / 30.44);
         const byAcc = expAcc.some((a) => a.L === "OUT_EXP");
         for (let d = today; d <= end; d = addD(d, 7)) {
-          if (byAcc) { for (const a of mExp) push("OUT_EXP", d, a.C, a.P, `${ref} \u00b7 weekly share`, week(a.M)); }
+          if (byAcc) {
+            const last = addD(d, 6);
+            for (const a of mExp) {
+              const own = Object.keys(a.X || {}).filter((x) => x >= d && x <= last);
+              if (own.length) own.forEach((x) => push("OUT_EXP", x, a.C, a.P, "Amount typed", a.X[x]));
+              else push("OUT_EXP", d, a.C, a.P, `${ref} \u00b7 weekly share`, week(a.M));
+            }
+          }
           else if (expM > 0) push("OUT_EXP", d, "", "Regular expenses", `${ref} \u00b7 weekly share`, week(expM));
         }
       }
