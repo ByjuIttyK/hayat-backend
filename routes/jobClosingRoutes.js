@@ -6,6 +6,7 @@
 // Table and tran type: jobClosing.sql
 //
 //   GET  /api/job-closing?date=2026-12-31                 jobs with invoiced value and W.I.P. up to the date, and closings done
+//   GET  /api/job-closing/job/3401                       is this job closed? (warning in the SIV screens)
 //   POST /api/job-closing/post     { date, jobs: [{ job, wip }] }    all jobs or none
 //   POST /api/job-closing/revoke   { id }
 //
@@ -111,6 +112,15 @@ module.exports = function (connection) {
     }
     const loose = [...wip.other, ...[...wip.map].filter(([k]) => !known.has(k)).flatMap(([, w]) => w.accs)].map((x) => ({ acc: x.acc, bal: x.bal }));
     return { date, rows, done: done.map((d) => ({ ...d, amount: r2(d.amount) })), loose, stop: stop || (date > todayUae() ? "The JV date is after today" : ""), canPost: !!(await right(req)) };
+  }));
+
+  router.get("/job-closing/job/:job", route(async (req) => {
+    const job = s(req.params.job);
+    const [[j]] = await db().query("SELECT IFNULL(CLOSED, 'N') AS c FROM job_card WHERE JOB_NO = ?", [job]);
+    if (!j || j.c !== "Y") return { job, closed: false };
+    const [[c]] = await db().query("SELECT DATE_FORMAT(CLOSE_DATE, '%d/%m/%Y') AS date, VCHR_NO AS vchrNo FROM job_close WHERE JOB_NO = ? AND KIND = 'C' AND STATUS = 'P' ORDER BY srno_row_id DESC LIMIT 1", [job])
+      .catch((e) => { if (e.code === "ER_NO_SUCH_TABLE") return [[]]; throw e; });
+    return { job, closed: true, date: c ? c.date : null, vchrNo: c ? c.vchrNo : null };
   }));
 
   const locked = async (fn) => {
