@@ -3,7 +3,7 @@
 // Bank PV (TRAN_TYPE '04') Approve / Revoke.
 //
 // WHICH PVs NEED APPROVAL (15-Dec-2026)
-//   Only when the PV is paid from (Credit side):
+//   Only when the PV has a CHEQUE NO. (26-Dec-2026) and is paid from (Credit side):
 //     • a bank account     — acc_mst.REPORT_LN = '111' and GL_CODE = '011', or
 //     • the PDC Issued a/c — 201-002-0-001
 //   Any other credit account (credit card etc.) needs no approval: no Approve
@@ -116,13 +116,27 @@ async function approvalAccounts(db) {
   return [...new Set([...APPROVAL_RULE.accCodes, ...rows.map((r) => String(r.ACC_CODE).trim())])];
 }
 
-/** Of these vouchers, the ones credited to an account that needs approval. */
+/**
+ * Of these vouchers, the ones that need approval (26-Dec-2026): the PV has a
+ * cheque no. (pdc_isu or current_chq) AND is credited to a bank / PDC Issued
+ * account. Bank transfers and credit card payments need no approval.
+ * Used by the PV screen, the PV list, phone approval and the weekly summary.
+ */
 async function needingApproval(db, tranType, vchrNos) {
   if (!vchrNos.length) return new Set();
+  const [chq] = await db.query(
+    `SELECT VCHR_NO FROM pdc_isu
+      WHERE TRAN_TYPE = ? AND VCHR_NO IN (?) AND TRIM(COALESCE(CHQ_NO, '')) <> ''
+     UNION
+     SELECT VCHR_NO FROM current_chq
+      WHERE TRAN_TYPE = ? AND VCHR_NO IN (?) AND TRIM(COALESCE(CHQ_NO, '')) <> ''`,
+    [tranType, vchrNos, tranType, vchrNos]
+  );
+  if (!chq.length) return new Set();
   const [rows] = await db.query(
     `SELECT DISTINCT VCHR_NO FROM tran_acc
       WHERE TRAN_TYPE = ? AND VCHR_NO IN (?) AND DB_CR = 'C' AND TRIM(ACC_CODE) IN (?)`,
-    [tranType, vchrNos, await approvalAccounts(db)]
+    [tranType, chq.map((r) => r.VCHR_NO), await approvalAccounts(db)]
   );
   return new Set(rows.map((r) => String(r.VCHR_NO).trim()));
 }
@@ -191,7 +205,7 @@ function factory(connection) {
       const required = (await needingApproval(db, tranType, [vchrNo])).size > 0;
       // Revoke stays open for any approved PV, so an earlier approval can always be taken back
       if (approve && !required) {
-        return res.status(400).json({ error: `PV ${vchrNo} as saved is not paid from a bank or PDC Issued account — no approval is needed` });
+        return res.status(400).json({ error: `PV ${vchrNo} as saved has no cheque from a bank or PDC Issued account — no approval is needed` });
       }
       const user = whoIs(req);
       // The WHERE on APPROVED makes it safe when two users press at once:
