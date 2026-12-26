@@ -12,6 +12,7 @@
         Year start = 1 January of that year, or ac_period.START_DATE if the period
         starts later in the same year (the budget is annual, so YTD never spans years).
         Accounts with no budget and no movement in the year are left out.
+        The Year End JV (tran type 47) is left out: it brings these accounts to nil.
    POST /api/save-budget  { rows: [{ ACC_CODE, YR_BUDGET }] }   → acc_mst.YR_BUDGET
 ══════════════════════════════════════════════════════════════════ */
 const express = require("express");
@@ -50,7 +51,7 @@ module.exports = function (connection) {
                 COALESCE(SUM(CASE WHEN t.DB_CR = 'C' THEN t.AMOUNT END), 0) AS Y_CR
            FROM acc_mst a
            JOIN rpln_mst r ON r.REPORT_LN = a.REPORT_LN
-           LEFT JOIN tran_acc t ON t.ACC_CODE = a.ACC_CODE AND t.DATTE BETWEEN ? AND ?
+           LEFT JOIN tran_acc t ON t.ACC_CODE = a.ACC_CODE AND t.DATTE BETWEEN ? AND ? AND t.TRAN_TYPE <> '47'
           WHERE r.PRIMARY_GROUP >= '03'
           GROUP BY a.ACC_CODE, a.ACC_HEAD, a.REPORT_LN, r.PRIMARY_GROUP, a.YR_BUDGET
          HAVING YR_BUDGET <> 0 OR Y_DR <> 0 OR Y_CR <> 0

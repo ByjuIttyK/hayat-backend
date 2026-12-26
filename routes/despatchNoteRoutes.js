@@ -29,7 +29,8 @@ const PDFDocument = require('pdfkit');
 
 // ── Self-call base URL (backend calls its own API to reuse existing routes) ──
 // Uses same port the Express server is running on.
-const SELF = process.env.SELF_URL || 'http://127.0.0.1:3001';
+//const SELF = process.env.SELF_URL || 'http://127.0.0.1:3001';
+const SELF = process.env.SELF_URL || `http://127.0.0.1:${process.env.PORT || 3001}`;
 
 module.exports = function (connection) {
   const router = express.Router();

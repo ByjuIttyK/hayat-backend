@@ -9,7 +9,8 @@
 // Accounting profit = the P&L for the year, worked out the same way as the
 // Profit & Loss screen: G/L accounts (acc_mst) whose report line is in primary
 // group '03' or above (rpln_mst.PRIMARY_GROUP >= '03'), credits − debits for
-// the period (no opening balance).
+// the period (no opening balance). The Year End JV (tran type 47) is left out: it
+// brings these accounts to nil.
 //
 // Add-backs and deductions come from acc_mst.CT_TREATMENT, set per account on
 // the screen's "Tag accounts" list:
@@ -129,7 +130,7 @@ module.exports = function (connection) {
               SUM(CASE WHEN t.DB_CR = 'C' THEN t.AMOUNT ELSE -t.AMOUNT END) AS NET_CR
          FROM acc_mst a
          JOIN rpln_mst r ON r.REPORT_LN = a.REPORT_LN
-         JOIN tran_acc t ON t.ACC_CODE = a.ACC_CODE AND t.DATTE BETWEEN ? AND ?
+         JOIN tran_acc t ON t.ACC_CODE = a.ACC_CODE AND t.DATTE BETWEEN ? AND ? AND t.TRAN_TYPE <> '47'
         WHERE r.PRIMARY_GROUP >= ?
         GROUP BY a.ACC_CODE, a.ACC_HEAD, a.CT_TREATMENT, r.PRIMARY_GROUP
         ORDER BY a.ACC_CODE`,

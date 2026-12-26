@@ -130,6 +130,7 @@ function kpiRouter(connection) {
   const router = express.Router();
   const db = connection.promise ? connection.promise() : connection;
 
+  // mth (sales and direct cost of the month) leaves out the Year End JV, tran type 47: it brings those accounts to nil
   async function computeMonth(asOn, live = false) {
     const d90 = addDays(asOn, -90);
     const mStart = asOn.slice(0, 8) + "01";
@@ -138,7 +139,7 @@ function kpiRouter(connection) {
               SUM(CASE WHEN t.DB_CR = 'D' THEN ${AMT} ELSE -${AMT} END)                          AS bal,
               SUM(CASE WHEN t.DATTE >  ? AND t.DB_CR = 'D' THEN ${AMT} ELSE 0 END)                  AS dr90,
               SUM(CASE WHEN t.DATTE >  ? AND t.DB_CR = 'C' THEN ${AMT} ELSE 0 END)                  AS cr90,
-              SUM(CASE WHEN t.DATTE >= ? THEN (CASE WHEN t.DB_CR = 'D' THEN ${AMT} ELSE -${AMT} END) ELSE 0 END) AS mth
+              SUM(CASE WHEN t.DATTE >= ? AND t.TRAN_TYPE <> '47' THEN (CASE WHEN t.DB_CR = 'D' THEN ${AMT} ELSE -${AMT} END) ELSE 0 END) AS mth
          FROM tran_acc t
          JOIN ac_list  a ON a.AC_CODE   = t.ACC_CODE
          JOIN rpln_mst p ON p.REPORT_LN = a.REPORT_LN

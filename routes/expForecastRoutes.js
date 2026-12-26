@@ -14,7 +14,7 @@ const express = require('express');
 // ---- adjust these to your schema -------------------------------------------
 const AMT_COL = 'AMOUNT';           // tran_acc amount column (single amount + DB_CR flag)
 const RL_DESC_COL = 'RP_HEAD';    // rpln_mst report-line description column
-const EXCLUDE_TRAN_TYPES = [];      // e.g. ['00','99'] opening / year-end provision JVs
+const EXCLUDE_TRAN_TYPES = ['47'];  // 47 = Year End JV, closes the income and expense accounts
 // -----------------------------------------------------------------------------
 
 const pad2 = (n) => String(n).padStart(2, '0');
