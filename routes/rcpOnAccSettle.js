@@ -1,6 +1,9 @@
 // routes/rcpOnAccSettle.js — on-account balances (rcp_on_acc) for Invoice Settlement
 //
 //   GET  /api/rcp-on-acc/:mode/:acCode   rcp_on_acc rows of one customer / supplier
+//   GET  /api/rcp-on-acc/sums?as_at_date=YYYY-MM-DD
+//        SUM(AMOUNT) per customer, for the Advance Rcpt column of the ageing
+//        summary (Dr rows, i.e. paid to the customer, are deducted)
 //   POST /api/rcp-on-acc/sync            { mode, tranType, vchrNo, acCode }
 //        AMOUNT = voucher amount (tran_acc) - what is settled (adj_dtl);
 //        0 when the voucher is fully settled. Worked out here from the saved
@@ -73,6 +76,30 @@ async function syncRcpOnAcc(conn, { side, tranType, vchrNo, acCode }) {
 module.exports = function (connection) {
   const router = express.Router();
   const db = connection.promise();
+
+  router.get("/rcp-on-acc/sums", async (req, res) => {
+    const asAt = String(req.query.as_at_date || "");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(asAt)) {
+      return res.status(400).json({ error: "as_at_date (YYYY-MM-DD) is required" });
+    }
+    try {
+      const [rows] = await db.execute(
+        `SELECT CUST_CODE,
+                SUM(CASE WHEN DB_CR = 'D' THEN -COALESCE(AMOUNT, 0)
+                         ELSE COALESCE(AMOUNT, 0) END) AS ADVANCE
+           FROM rcp_on_acc
+          WHERE CUST_CODE IS NOT NULL
+            AND (DOC_DATE IS NULL OR DOC_DATE < DATE_ADD(?, INTERVAL 1 DAY))
+          GROUP BY CUST_CODE
+         HAVING ADVANCE <> 0`,
+        [asAt]
+      );
+      res.json(rows);
+    } catch (err) {
+      console.error("[rcpOnAccSettle] sums:", err);
+      res.status(500).json({ error: "Could not load the advance receipts" });
+    }
+  });
 
   router.get("/rcp-on-acc/:mode/:acCode", async (req, res) => {
     if (!SIDE[req.params.mode]) {
