@@ -6,6 +6,8 @@
 // current ac_period is used (utils/periodFilter.js).
 // 11-Nov-2026: TRAN_TYPE 04 rows carry ALL_CHQ_NOS (every cheque no. of the voucher, space separated)
 //   so InfoGrid's Cheque No filter finds a voucher by its 2nd / 3rd … cheque (InfoGridChequeSearch.ts).
+// 28-Dec-2026: TRAN_TYPE 04 — a voucher without a cheque shows its bank transfer no. / date
+//   (vouchers.BANK_TRF_NO, BANK_TRF_DATE) in CHEQUE_NO / CHEQUE_DT; the Cheque No filter finds it too.
 
 const express = require("express");
 const periodFilter = require("../utils/periodFilter");
@@ -78,7 +80,13 @@ module.exports = function (connection) {
         "   GROUP BY t.TRAN_TYPE, t.VCHR_NO) " +
         "SELECT v.TRAN_TYPE, v.VCHR_NO, DATE_FORMAT(v.DATTE,'%d/%m/%Y') AS DATTE, " +
         "v.ACC_CODE, v.CUST_CODE, " +
-        "chq.CHEQUE_NO, DATE_FORMAT(chq.CHEQUE_DT,'%d/%m/%y') AS CHEQUE_DT, chq.CHQ_COUNT, chq.ALL_CHQ_NOS, " +
+        // cheque and bank transfer are mutually exclusive: cheque if there is one, else the transfer
+        "COALESCE(NULLIF(chq.CHEQUE_NO,''), NULLIF(TRIM(v.BANK_TRF_NO),'')) AS CHEQUE_NO, " +
+        "DATE_FORMAT(CASE WHEN NULLIF(chq.CHEQUE_NO,'') IS NULL " +
+        "                 THEN COALESCE(v.BANK_TRF_DATE, chq.CHEQUE_DT) " +
+        "                 ELSE chq.CHEQUE_DT END, '%d/%m/%y') AS CHEQUE_DT, " +
+        "chq.CHQ_COUNT, " +
+        "COALESCE(NULLIF(chq.ALL_CHQ_NOS,''), NULLIF(TRIM(v.BANK_TRF_NO),'')) AS ALL_CHQ_NOS, " +
         amountCol + "v.AMOUNT AS VCHR_AMOUNT, " +
         "v.NARRATION1, v.NARRATION2, ac_list.AC_HEAD AS ACC_HEAD, " +
         "v.BANK_NAME, v.PAID_TO, v.CAN_CEL, v.CONTRA_FLG, " +
