@@ -4,16 +4,17 @@
 //    const stlApi = require("./routes/stlApi");
 //    app.use("/api", stlApi(connection));
 // Needs: multer (already used for uploads), GEMINI_API_KEY in .env
-//        optional GEMINI_MODEL (default gemini-2.5-flash)
+//        optional GEMINI_MODEL (default gemini-2.5-flash) and GEMINI_FALLBACK_MODEL
+//        (default gemini-3.5-flash-lite), used when the first is busy or slow — see utils/geminiAsk.js
 // =====================================================================
 const express = require("express");
 const multer = require("multer");
 const path = require("path");
 const fs = require("fs");
+const geminiAsk = require("../utils/geminiAsk"); // 28-Dec-2026: main model, then the Lite model
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
 const ATTACH_DIR = path.join(__dirname, "..", "uploads", "stl");
-const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
 const OK_MIME = ["application/pdf", "image/png", "image/jpeg", "image/jpg", "image/webp"];
 
 // ---------- helpers ----------
@@ -186,28 +187,17 @@ module.exports = function (connection) {
       if (!req.file) throw userErr("No file received");
       const mime = req.file.mimetype === "image/jpg" ? "image/jpeg" : req.file.mimetype;
       if (!OK_MIME.includes(mime)) throw userErr("Upload the bank advice as PDF, PNG, JPG or WEBP");
-      const key = process.env.GEMINI_API_KEY;
-      if (!key) throw new Error("GEMINI_API_KEY is not set on the server");
 
-      const r = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "x-goog-api-key": key },
-          body: JSON.stringify({
-            contents: [{
-              role: "user",
-              parts: [
-                { inline_data: { mime_type: mime, data: req.file.buffer.toString("base64") } },
-                { text: AI_PROMPT },
-              ],
-            }],
-            generationConfig: { responseMimeType: "application/json", temperature: 0 },
-          }),
-        }
-      );
-      const j = await r.json();
-      if (!r.ok) throw new Error(j?.error?.message || `AI service error ${r.status}`);
+      const j = await geminiAsk({
+        contents: [{
+          role: "user",
+          parts: [
+            { inline_data: { mime_type: mime, data: req.file.buffer.toString("base64") } },
+            { text: AI_PROMPT },
+          ],
+        }],
+        generationConfig: { responseMimeType: "application/json", temperature: 0 },
+      }, "stl");
       const text = (j.candidates?.[0]?.content?.parts || []).map((p) => p.text || "").join("");
       let ai;
       try {
