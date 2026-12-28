@@ -5,8 +5,9 @@
 //        AMOUNT = voucher amount (tran_acc) - what is settled (adj_dtl);
 //        0 when the voucher is fully settled. Worked out here from the saved
 //        tables, never taken from the screen, so running it again is safe.
-//   POST /api/rcp-on-acc/balance         { acCode, rows: [{ docType, docNo, dbCr, balance }] }
-//        balances typed by the user in the On account grid (all saved or none).
+//   POST /api/rcp-on-acc/balance         { acCode, rows: [{ docType, docNo, dbCr, balance, isNew, deleted }] }
+//        changes made in the On account grid: balance typed, row added, row
+//        deleted (all saved or none).
 //
 // Register in HayatDb.js, beside invSettle:
 //   const rcpOnAccSettle = require("./routes/rcpOnAccSettle");
@@ -129,13 +130,22 @@ module.exports = function (connection) {
       conn = await db.getConnection();
       await conn.beginTransaction();
       for (const r of rows) {
+        const key = [r.docNo, r.docType, acCode, r.dbCr ?? null];
+        const where = `WHERE DOC_NO = ? AND DOC_TYPE = ? AND CUST_CODE = ? AND DB_CR <=> ?`;
+        if (r.deleted) {
+          await conn.execute(`DELETE FROM rcp_on_acc ${where}`, key);
+          continue;
+        }
         const amt = r.balance === "" || r.balance == null ? NaN : Number(r.balance);
         if (!Number.isFinite(amt) || amt < 0) {
           throw bad(`${r.docNo}: enter a balance of zero or more`);
         }
         const bal = round2(amt);
         const [[v]] = await conn.execute(
-          `SELECT COUNT(*) AS n, COALESCE(SUM(AMOUNT), 0) AS amount FROM tran_acc
+          `SELECT COUNT(*) AS n, COALESCE(SUM(AMOUNT), 0) AS amount,
+                  DATE_FORMAT(MIN(DATTE), '%Y-%m-%d') AS docDate,
+                  MIN(MAIN_SR_NO) AS mainSrNo
+             FROM tran_acc
             WHERE TRAN_TYPE = ? AND vchr_no = ? AND ACC_CODE = ? AND DB_CR <=> ?`,
           [r.docType, r.docNo, acCode, r.dbCr ?? null]
         );
@@ -143,9 +153,19 @@ module.exports = function (connection) {
         if (Number(v.n) && bal > round2(v.amount)) {
           throw bad(`${r.docNo}: balance ${bal.toFixed(2)} is more than the voucher amount ${Number(v.amount).toFixed(2)}`);
         }
-        const key = [r.docNo, r.docType, acCode, r.dbCr ?? null];
-        const where = `WHERE DOC_NO = ? AND DOC_TYPE = ? AND CUST_CODE = ? AND DB_CR <=> ?`;
         const [old] = await conn.execute(`SELECT AMOUNT FROM rcp_on_acc ${where} FOR UPDATE`, key);
+        if (!old.length && r.isNew) {
+          if (!Number(v.n)) throw bad(`Voucher ${r.docType}/${r.docNo} not found for ${acCode}`, 404);
+          const sr = Number(v.mainSrNo);
+          await conn.execute(
+            `INSERT INTO rcp_on_acc
+               (DOC_NO, DOC_TYPE, DOC_DATE, CUST_CODE, AMOUNT, DB_CR, STLD_AMT, STLD_TYPE, MAIN_SR_NO)
+             VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?)`,
+            [r.docNo, r.docType, v.docDate, acCode, bal, r.dbCr ?? null,
+             v.mainSrNo != null && sr <= 9999 ? sr : null]
+          );
+          continue;
+        }
         if (!old.length) throw bad(`${r.docNo} is no longer in the on-account list`, 404);
         await conn.execute(`UPDATE rcp_on_acc SET AMOUNT = 0, STLD_AMT = 0 ${where}`, key);
         if (bal > 0) {
