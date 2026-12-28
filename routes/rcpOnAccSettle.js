@@ -3,10 +3,10 @@
 //   GET  /api/rcp-on-acc/:mode/:acCode   rcp_on_acc rows of one customer / supplier
 //   POST /api/rcp-on-acc/sync            { mode, tranType, vchrNo, acCode }
 //        AMOUNT = voucher amount (tran_acc) - what is settled (adj_dtl);
-//        0 when the voucher is fully settled.
-//
-// The balance is worked out here from the saved tables, never taken from the
-// screen, so running it again is always safe.
+//        0 when the voucher is fully settled. Worked out here from the saved
+//        tables, never taken from the screen, so running it again is safe.
+//   POST /api/rcp-on-acc/balance         { acCode, rows: [{ docType, docNo, dbCr, balance }] }
+//        balances typed by the user in the On account grid (all saved or none).
 //
 // Register in HayatDb.js, beside invSettle:
 //   const rcpOnAccSettle = require("./routes/rcpOnAccSettle");
@@ -79,12 +79,13 @@ module.exports = function (connection) {
     }
     try {
       const [rows] = await db.execute(
-        `SELECT DOC_NO AS docNo, DOC_TYPE AS docType,
-                DATE_FORMAT(DOC_DATE, '%d/%m/%Y') AS docDate, DB_CR AS dbCr,
-                COALESCE(AMOUNT, 0) - COALESCE(STLD_AMT, 0) AS balance
+        `SELECT DOC_NO AS docNo, DOC_TYPE AS docType, DB_CR AS dbCr,
+                DATE_FORMAT(MIN(DOC_DATE), '%d/%m/%Y') AS docDate,
+                SUM(COALESCE(AMOUNT, 0) - COALESCE(STLD_AMT, 0)) AS balance
            FROM rcp_on_acc
           WHERE CUST_CODE = ?
-          ORDER BY DOC_DATE DESC, DOC_NO DESC`,
+          GROUP BY DOC_NO, DOC_TYPE, DB_CR
+          ORDER BY MIN(DOC_DATE) DESC, DOC_NO DESC`,
         [req.params.acCode]
       );
       res.json(rows.map((r) => ({ ...r, balance: Number(r.balance) })));
@@ -110,6 +111,52 @@ module.exports = function (connection) {
     } catch (err) {
       if (conn) await conn.rollback().catch(() => {});
       console.error("[rcpOnAccSettle] sync:", err);
+      res.status(err.status || 500).json({ error: err.message });
+    } finally {
+      if (conn) conn.release();
+    }
+  });
+
+  // --- balances typed in the grid -------------------------------------------
+  router.post("/rcp-on-acc/balance", async (req, res) => {
+    const { acCode, rows } = req.body || {};
+    if (!acCode || !Array.isArray(rows) || !rows.length) {
+      return res.status(400).json({ error: "acCode and rows are required" });
+    }
+    const bad = (msg, status = 400) => Object.assign(new Error(msg), { status });
+    let conn;
+    try {
+      conn = await db.getConnection();
+      await conn.beginTransaction();
+      for (const r of rows) {
+        const amt = r.balance === "" || r.balance == null ? NaN : Number(r.balance);
+        if (!Number.isFinite(amt) || amt < 0) {
+          throw bad(`${r.docNo}: enter a balance of zero or more`);
+        }
+        const bal = round2(amt);
+        const [[v]] = await conn.execute(
+          `SELECT COUNT(*) AS n, COALESCE(SUM(AMOUNT), 0) AS amount FROM tran_acc
+            WHERE TRAN_TYPE = ? AND vchr_no = ? AND ACC_CODE = ? AND DB_CR <=> ?`,
+          [r.docType, r.docNo, acCode, r.dbCr ?? null]
+        );
+        // old documents may have no tran_acc line; those are not checked
+        if (Number(v.n) && bal > round2(v.amount)) {
+          throw bad(`${r.docNo}: balance ${bal.toFixed(2)} is more than the voucher amount ${Number(v.amount).toFixed(2)}`);
+        }
+        const key = [r.docNo, r.docType, acCode, r.dbCr ?? null];
+        const where = `WHERE DOC_NO = ? AND DOC_TYPE = ? AND CUST_CODE = ? AND DB_CR <=> ?`;
+        const [old] = await conn.execute(`SELECT AMOUNT FROM rcp_on_acc ${where} FOR UPDATE`, key);
+        if (!old.length) throw bad(`${r.docNo} is no longer in the on-account list`, 404);
+        await conn.execute(`UPDATE rcp_on_acc SET AMOUNT = 0, STLD_AMT = 0 ${where}`, key);
+        if (bal > 0) {
+          await conn.execute(`UPDATE rcp_on_acc SET AMOUNT = ? ${where} LIMIT 1`, [bal, ...key]);
+        }
+      }
+      await conn.commit();
+      res.json({ saved: rows.length });
+    } catch (err) {
+      if (conn) await conn.rollback().catch(() => {});
+      console.error("[rcpOnAccSettle] balance:", err.message);
       res.status(err.status || 500).json({ error: err.message });
     } finally {
       if (conn) conn.release();

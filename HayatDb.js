@@ -8121,3 +8121,6 @@ app.use("/api", authMiddleware, require("./routes/qualityRoutes")(connection));
 //
 app.use("/api", authMiddleware, require("./routes/quotFollowRoutes")(connection));
 //
+const rcpOnAccSettle = require("./routes/rcpOnAccSettle");
+app.use("/api", authMiddleware, rcpOnAccSettle(connection));
+//
