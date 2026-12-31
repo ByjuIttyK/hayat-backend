@@ -5280,20 +5280,19 @@ app.get("/api/tranaccNext/:vch", function (req, res) {
 });
 app.get("/api/prethdr/:vch", function (req, res) {
   connection.query(
-    "select a.VCHR_NO,DATE_FORMAT(a.VCHR_DATE,'%d/%m/%Y') as VCHR_DATE, a.SUP_CODE," +
-    " b.SUP_NAME, a.INV_AMOUNT, a.INV_NO, a.INV_DATE,a.NARRATION ,a.DISCOUNT" +
-    " from pret_hdr a left outer join sup_mst b ON  a.SUP_CODE = b.SUP_CODE  where  a.VCHR_NO = ? " +
-    " ORDER BY a.VCHR_NO DESC",
+    "select a.VCHR_NO, DATE_FORMAT(a.VCHR_DATE,'%d/%m/%Y') as VCHR_DATE, a.SUP_CODE," +
+    " b.SUP_NAME, a.INV_AMOUNT, a.PJV_NO, a.INV_NO," +
+    " DATE_FORMAT(a.INV_DATE,'%d/%m/%Y') as INV_DATE," +
+    " a.NARRATION, a.DISCOUNT, a.VAT_PERC, a.VAT_AMOUNT" +
+    " from pret_hdr a left outer join sup_mst b ON a.SUP_CODE = b.SUP_CODE" +
+    " where a.VCHR_NO = ?",
     [req.params.vch],
-
     function (err, result) {
       if (err) {
-        throw err;
-      } else {
-        console.log("PRET_HDR", result.rows);
-        res.json(result);
-
+        console.error("prethdr:", err);
+        return res.status(500).json({ message: err.sqlMessage || "Query error" });
       }
+      res.json(result);
     }
   );
 });

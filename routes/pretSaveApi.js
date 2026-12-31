@@ -15,7 +15,7 @@
 // The response returns the saved VchrNo; if it differs from the number the
 // screen was showing, `changed` is true and `message` says so.
 //
-// Header columns written: VCHR_NO, VCHR_DATE, SUP_CODE, INV_NO, INV_DATE,
+// Header columns written: VCHR_NO, VCHR_DATE, SUP_CODE, PJV_NO, INV_NO, INV_DATE,
 // NARRATION, DISCOUNT, VAT_PERC, VAT_AMOUNT, INV_AMOUNT — check them with
 // `desc pret_hdr;` (the screen already reads all of these back via /api/prethdr).
 
@@ -139,7 +139,7 @@ module.exports = function (connection) {
             vchrNo,
             netData.PjvDt,
             String(netData.SupCd).trim(),
-             netData.PjvNo,
+            String(netData.PjvNo ?? "").trim() || null,   // PJV being returned
             String(netData.InvNo ?? "").trim() || null,
             netData.InvDt || null,
             netData.Narration ?? null,
@@ -185,7 +185,7 @@ module.exports = function (connection) {
         VatAmt: netData.VatAmt,
         DiscAmt: netData.discAmt,
         NetAmt: netData.AMOUNT,
-        JobNo: netData.PjvNo || null,
+        JobNo: null,   // a purchase return has no job (the PJV No. was going in here)
       }, conn);
 
           await commit(conn);
